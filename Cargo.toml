@@ -4,6 +4,7 @@ members = [
     "crates/ui-dsl",
     "crates/host-core",
     "crates/sandbox",
+    "crates/renderer",
 ]
 
 [workspace.package]

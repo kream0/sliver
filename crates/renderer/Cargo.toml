@@ -1,0 +1,21 @@
+[package]
+name = "sliver-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform native wgpu vector/SDF + glyph atlas renderer, Taffy Flexbox/Grid dirty-subtree layout, 30-widget catalog, and AccessKit a11y"
+
+[dependencies]
+sliver-ui-dsl.workspace = true
+sliver-host-core.workspace = true
+slotmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+taffy.workspace = true
+ab_glyph.workspace = true
+accesskit.workspace = true
+image.workspace = true
