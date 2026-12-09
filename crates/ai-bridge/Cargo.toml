@@ -1,0 +1,19 @@
+[package]
+name = "sliver-ai-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-provider HTTP/2 streaming AI bridge (genai + native SSE), KV-cached immutable prompt prefix, 2-tier model router, and embedded MCP client"
+
+[dependencies]
+sliver-ui-dsl.workspace = true
+sliver-host-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+genai.workspace = true
+futures-util.workspace = true
+sha2.workspace = true
+hex.workspace = true

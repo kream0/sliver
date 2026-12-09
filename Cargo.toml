@@ -5,6 +5,7 @@ members = [
     "crates/host-core",
     "crates/sandbox",
     "crates/renderer",
+    "crates/ai-bridge",
 ]
 
 [workspace.package]
