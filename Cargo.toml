@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ui-dsl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+sliver-ui-dsl = { path = "crates/ui-dsl" }
+sliver-host-core = { path = "crates/host-core" }
+sliver-sandbox = { path = "crates/sandbox" }
+sliver-renderer = { path = "crates/renderer" }
+sliver-ai-bridge = { path = "crates/ai-bridge" }
+
+# Core data structures & serialization
+slotmap = { version = "1.0", features = ["serde"] }
+smallvec = { version = "1.13", features = ["serde", "const_generics"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+
+# Cryptography, Zero-Trust capability MACs & KV-cache fingerprinting
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+
+# Persistence & Host-Only Secrets
+rusqlite = { version = "0.43" }
+keyring = { version = "4.2" }
+
+# Tier-1 & Tier-2 Sandboxes
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "array-buffer"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "wat", "anyhow", "component-model"] }
+
+# Native GPU, Flexbox/Grid Layout, Typography & Accessibility
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "dx12", "metal", "wgsl", "drm"] }
+pollster = "0.4"
+bytemuck = { version = "1.18", features = ["derive"] }
+taffy = { version = "0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
+ab_glyph = "0.2.32"
+accesskit = "0.25.2"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland"] }
+
+# Async, Multi-Provider AI Transport & Live Studio
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "net"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream"] }
+genai = { version = "0.7.7", default-features = false, features = ["rustls-tls"] }
+futures-util = "0.3"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
