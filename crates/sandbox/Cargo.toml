@@ -1,0 +1,23 @@
+[package]
+name = "sliver-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-tier local execution sandbox: hardened worker-isolated QuickJS-NG (rquickjs) + fuel-metered Wasmtime engine"
+
+[features]
+default = []
+jit-cranelift = ["wasmtime/cranelift"]
+
+[dependencies]
+sliver-ui-dsl.workspace = true
+sliver-host-core.workspace = true
+rquickjs.workspace = true
+wasmtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
