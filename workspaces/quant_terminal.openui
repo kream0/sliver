@@ -1,0 +1,10 @@
+@meta { title: "SLIVER // Quant Execution & DMA Orderflow Desk", capabilities: ["mcp.telemetry_read"] }
+@state { query: "", min_price: 80, live_dma: true, rows: [{ ticker: "NVDA-PERP", price: 142.85, spread_bps: 0.4, volume: "4.82M", status: "LIVE" }, { ticker: "MSFT-EQ", price: 468.20, spread_bps: 0.3, volume: "1.94M", status: "LIVE" }, { ticker: "AMD-PERP", price: 164.50, spread_bps: 0.6, volume: "3.11M", status: "HEDGED" }, { ticker: "INTC-EQ", price: 24.15, spread_bps: 1.1, volume: "6.40M", status: "PAUSED" }, { ticker: "AVGO-EQ", price: 182.90, spread_bps: 0.5, volume: "2.25M", status: "LIVE" }, { ticker: "TSM-ADR", price: 196.40, spread_bps: 0.4, volume: "5.08M", status: "LIVE" }, { ticker: "META-EQ", price: 592.10, spread_bps: 0.3, volume: "1.62M", status: "LIVE" }], alpha_bps: [104, 118, 115, 136, 152, 148, 171, 189, 196, 224, 241, 258] }
+@compute filtered_rows = rows.filter(r => r.price >= min_price && r.ticker.toLowerCase().includes(query.toLowerCase()))
+@compute venue_count = filtered_rows.length
+@action reset_desk() = query = ""; min_price = 0
+@action run_wasm_risk() = wasm://analytics/analyze_series()
+root = Split(0.28, [sidebar, desk_main])
+sidebar = Card("DMA Execution Filter", [CommandBar($query, "Search ticker...", shortcut: "Ctrl+K"), Slider($min_price, 0, 600, label: "Min Price ($)"), Toggle($live_dma, "Zero-Copy Kernel Feed"), Stat("Active Instruments", $venue_count, delta: "0 API Calls"), Badge("KV-Cache Prefix: HIT (90%)", tone: "ok"), Button("Run Wasmtime Risk Kernel", @run_wasm_risk, variant: "ghost"), Button("Reset Desk Filters", @reset_desk, variant: "primary")])
+desk_main = Stack([kpi_row, Chart("area", $alpha_bps, title: "Cumulative Intraday Net Alpha (bps) // 120 FPS wgpu Vector Pass"), VirtualTable($filtered_rows, ["ticker", "price", "spread_bps", "volume", "status"])], gap: 14)
+kpi_row = Grid(4, [Stat("Local Filter P99", "0.24 ms", delta: "QuickJS-NG"), Stat("GPU Frame Time", "1.65 ms", delta: "120+ FPS"), Stat("Token Reduction", "68.7%", delta: "vs JSON"), Stat("Snapshot Reload", "0.39 ms", delta: "SQLite WAL")], gap: 12)

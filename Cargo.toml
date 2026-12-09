@@ -6,6 +6,7 @@ members = [
     "crates/sandbox",
     "crates/renderer",
     "crates/ai-bridge",
+    "crates/os-shell",
 ]
 
 [workspace.package]

@@ -1,0 +1,25 @@
+[package]
+name = "sliver-os-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SLIVER AI-OS native cross-platform shell: Linux DRM/KMS, Windows Shell Launcher, macOS Metal kiosk, headless Vulkan appliance, CLI & live Studio"
+
+[[bin]]
+name = "sliver"
+path = "src/main.rs"
+
+[dependencies]
+sliver-ui-dsl.workspace = true
+sliver-host-core.workspace = true
+sliver-sandbox.workspace = true
+sliver-renderer.workspace = true
+sliver-ai-bridge.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+axum.workspace = true

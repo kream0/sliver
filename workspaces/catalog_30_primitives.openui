@@ -1,0 +1,18 @@
+@meta { title: "SLIVER // Complete 30-Primitive Native GPU Catalog Showcase", capabilities: ["mcp.telemetry_read"] }
+@state { query: "", threshold: 42, live_mode: true, checked_ok: true, selected_env: "Vulkan-1.4", active_tab: "Telemetry", series_a: [18, 32, 29, 48, 64, 59, 82, 95], spark_pts: [4, 7, 6, 11, 15, 14, 19], nav_items: ["1. Arena SlotMap", "2. Taffy Dirty-DAG", "3. WGSL Vector Pass"], tree_nodes: ["crates/ui-dsl", "crates/host-core", "crates/renderer", "crates/sandbox"], rows: [{ widget: "VirtualTable", cost_us: 38, a11y: "Table", status: "120 FPS" }, { widget: "Chart", cost_us: 44, a11y: "GraphicsObject", status: "READY" }, { widget: "CodeView", cost_us: 29, a11y: "Code", status: "ACTIVE" }] }
+@compute filtered_rows = rows.filter(r => r.cost_us <= threshold + 20 && r.widget.toLowerCase().includes(query.toLowerCase()))
+@action ping_local() = threshold = 60
+
+root = Split(0.32, [left_catalog, right_catalog])
+
+left_catalog = Scroll(Card("Controls & Navigation (18 Primitives)", [header_row, Divider(), CommandBar($query, "Command search...", shortcut: "Ctrl+P"), Input($query, "Bound $query text input..."), Slider($threshold, 0, 100, label: "Cost Ceiling (us)"), Toggle($live_mode, "120 Hz Dirty-Subtree Sync"), Checkbox($checked_ok, "AccessKit A11y Tree Export"), Select($selected_env, ["Vulkan-1.4", "DirectX-12", "Metal-3", "Linux-DRM"]), Progress(78, max: 100, label: "KV-Cache Hit Ratio (78%)"), Sparkline($spark_pts), List($nav_items), Tree($tree_nodes), Spacer(4), Button("Boost Ceiling Locally", @ping_local, variant: "primary")]))
+
+header_row = Stack([Avatar("Sliver Runtime"), Stack([Title("30 Native Primitives"), Text("Zero HTML / Zero CSS / 100% GPU", tone: "muted"), Badge("A2UI v1.0 Certified", tone: "ok")], gap: 4)], dir: "row", gap: 12)
+
+right_catalog = Tabs(["Telemetry", "Rich Content"], [tab_telemetry, tab_content], active: $active_tab)
+
+tab_telemetry = Stack([kpi_cards, Chart("area", $series_a, title: "WGSL Anti-Aliased Vector Area Series"), VirtualTable($filtered_rows, ["widget", "cost_us", "a11y", "status"]), Canvas2D($spark_pts, height: 120, caption: "Canvas2D Procedural GPU Vector Waveform")], gap: 12)
+
+kpi_cards = Grid(3, [Stat("Primitives", "30 / 30", delta: "MIT/Apache"), Stat("Frame Budget", "1.62 ms", delta: "< 8.33 ms"), Stat("DOM Nodes", "0", delta: "SlotMap")], gap: 12)
+
+tab_content = Stack([Markdown("# Native Streaming Markdown\nCompiled straight into GPU glyph runs with zero WebView."), CodeView("root = Split(0.32, [left, right])\n@compute out = rows.filter(r => r.ok)", lang: "openui"), MediaView("gpu://waveform/0", height: 130, caption: "MediaView GPU Texture Surface")], gap: 12)
