@@ -65,7 +65,18 @@ SCENARIOS = [
             # cv, V2) or builds vertices in a loop: "cube" newly in the code, 8 new 3D vertices, or
             # the 12 edges of a cube.
             ("a cube is added", lambda t, title, prev: ("cube" in code(t) and "cube" not in code(prev))
-             or vertices(t) >= vertices(prev) + 8 or edges(t) >= edges(prev) + 12),
+             or vertices(t) >= vertices(prev) + 8 or edges(t) >= edges(prev) + 12
+             or code(t).count("box(") > code(prev).count("box(")),
+        ],
+    },
+    {
+        # The 2026-12-11 session: 2D charts made 3D drew lines in 3D, then an empty "hourglass".
+        "name": "cpu-ram-3d",
+        "turns": ["cpu and ram live charts", "make it 3d", "use geometric 3d shapes"],
+        "checks": [
+            ("the system source is still read", lambda t, title: 'system: "stats"' in t),
+            ("the 3D view is a shader", lambda t, title: "@shader" in t and "shader(" in t),
+            ("the shader gets the data", lambda t, title: bool(re.search(r"shader\([^\n]*(inputs|series):", t))),
         ],
     },
     {

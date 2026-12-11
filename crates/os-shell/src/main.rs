@@ -903,7 +903,7 @@ fn workspace_report(rt: &SliverRuntime) -> serde_json::Value {
         "actions": arena.action_by_name.keys().filter(|k| !k.starts_with("__")).collect::<Vec<_>>(),
         "timers": arena.timers,
         "sources": arena.sources.values().map(|s| serde_json::json!({
-            "name": s.name, "url": s.url, "file": s.file, "headers": s.headers.keys().collect::<Vec<_>>(),
+            "name": s.name, "url": s.url, "file": s.file, "system": s.system, "headers": s.headers.keys().collect::<Vec<_>>(),
             // `url: $full_url` resolved against the state, as the host would read it.
             "resolved_url": s.url.strip_prefix('$')
                 .map(|k| rt.host.state.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string())
@@ -914,6 +914,19 @@ fn workspace_report(rt: &SliverRuntime) -> serde_json::Value {
             "name": i.name, "secret": i.secret, "host": i.host,
         })).collect::<Vec<_>>(),
         "canvas_handlers": canvas_handlers,
+        "shaders": arena.nodes.values().filter(|n| n.kind == WidgetKind::Shader).map(|n| {
+            let name = sliver_renderer::shader::shader_name(n, &rt.host.state);
+            let iface = sliver_renderer::shader::interface_of(n);
+            let code = arena.shaders.get(&name).map(|d| d.code.as_str()).unwrap_or("");
+            let mouse = ["iMouse", "iDrag", "iZoom"].iter().any(|k| code.contains(k));
+            serde_json::json!({
+                "name": name,
+                "inputs": iface.values,
+                "series": iface.series,
+                "mouse": mouse,
+                "lines": code.lines().count(),
+            })
+        }).collect::<Vec<_>>(),
         "largest_state_array": largest_array,
         "problems": rt.workspace_problems(),
         "ignored_lines": rt.ignored_lines(),

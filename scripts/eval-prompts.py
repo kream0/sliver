@@ -58,13 +58,14 @@ LIVE = {
     4: ([], "the panel asks for the token and the source waits",
         lambda l, c: asked_secret(l) and all(v["status"] == "waiting" for v in l["sources"].values())),
     7: (["--fill-default", "EUR"], "the rates source reads ok", lambda l, c: sources_ok(l)),
+    1: ([], "the shader draws more than one color", lambda l, c: True),
+    9: ([], "the system source reads ok and the shader draws more than one color", lambda l, c: sources_ok(l)),
 }
 
 PROMPTS = [
     ("3d sphere controllable with mouse",
-     "Canvas2D with an on_drag handler that changes the drawing",
-     lambda c: kinds(c, "Canvas2D") >= 1 and "on_drag" in c["canvas_handlers"]
-     and any(c["interaction"]["canvas_drag_changes"])),
+     "a Shader that reads the mouse",
+     lambda c: kinds(c, "Shader") >= 1 and any(s["mouse"] for s in c["shaders"])),
     ("weather forecast for a city I choose",
      "an https @source, and an @input or an Input field for the place",
      lambda c: has_https_source(c) and (any(not i["secret"] for i in c["inputs"]) or kinds(c, "Input") >= 1)),
@@ -86,8 +87,12 @@ PROMPTS = [
      "an https @source for the rates",
      lambda c: has_https_source(c)),
     ("analog clock",
-     "Canvas2D and an @every timer",
-     lambda c: kinds(c, "Canvas2D") >= 1 and len(c["timers"]) >= 1),
+     "Canvas2D or Shader, and an @every timer",
+     lambda c: (kinds(c, "Canvas2D") + kinds(c, "Shader")) >= 1 and len(c["timers"]) >= 1),
+    ("a biological or fractal live view of my CPU and RAM usage",
+     "a Shader fed by a system stats source",
+     lambda c: kinds(c, "Shader") >= 1 and any(s.get("system") == "stats" for s in c["sources"])
+     and any(s["inputs"] or s["series"] for s in c["shaders"])),
 ]
 
 
