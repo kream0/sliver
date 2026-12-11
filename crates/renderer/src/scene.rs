@@ -273,7 +273,7 @@ fn emit_setup_panel(
         let (tx, tw) = crate::field::setup_field_text_box(*b);
         let ty = b.y + 9.0;
         let shown = match field.kind {
-            SetupFieldKind::Secret => "•".repeat(field.value.chars().count().min(64)),
+            SetupFieldKind::Secret => "•".repeat(field.value.chars().count()),
             _ => field.value.clone(),
         };
         if shown.is_empty() {
@@ -1440,7 +1440,9 @@ fn emit_chart_widget(
         let slot = plot_w / count as f32;
         let step = ((70.0 / slot).ceil() as usize).max(1);
         for (i, label) in labels.iter().enumerate().take(count) {
-            if i % step != 0 && i + 1 != count {
+            let last = i + 1 == count;
+            // A regular label too close to the last one would overlap it.
+            if !last && (i % step != 0 || (i != 0 && count - 1 - i < step)) {
                 continue;
             }
             let cx = if is_bar { plot_x + (i as f32 + 0.5) * slot } else { plot_x + i as f32 / (count - 1).max(1) as f32 * plot_w };

@@ -427,10 +427,14 @@ impl DesktopKioskWindowApp {
 
     /// A press at `cx` in the focused field: one click puts the caret, two select a word, three
     /// select everything; Shift extends the selection.
-    fn click_in_field(&mut self, cx: f32, cy: f32) {
+    /// `fresh`: the field got the focus with this click, and was drawn from its first character.
+    fn click_in_field(&mut self, cx: f32, cy: f32, fresh: bool) {
         let Some(field) = self.focused_field() else {
             return;
         };
+        if fresh {
+            self.runtime.host.chrome.edit.first = 0;
+        }
         let Some((x, _, size)) = self.field_text_box(&field) else {
             return;
         };
@@ -514,12 +518,13 @@ impl DesktopKioskWindowApp {
             return false;
         }
         if let Some(i) = g.fields.iter().position(|b| b.contains(cx, cy)) {
-            if self.focused_field() != Some(FieldRef::Setup(i)) {
+            let fresh = self.focused_field() != Some(FieldRef::Setup(i));
+            if fresh {
                 self.unfocus();
                 self.runtime.host.chrome.setup.focused = Some(i);
                 self.field_focused();
             }
-            self.click_in_field(cx, cy);
+            self.click_in_field(cx, cy, fresh);
         } else if let Some(i) = g.retry.iter().position(|b| b.contains(cx, cy)) {
             if let Some((name, _)) = self.runtime.host.chrome.setup.errors.get(i).cloned() {
                 self.sources.retry(&name);
@@ -756,8 +761,9 @@ impl DesktopKioskWindowApp {
 
         let bar = host_command_bar_rect(vw);
         if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && bar.contains(cx, cy) {
+            let fresh = self.focused_field() != Some(FieldRef::Command);
             self.focus_command_bar();
-            self.click_in_field(cx, cy);
+            self.click_in_field(cx, cy, fresh);
             return;
         }
         if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && history_button_rect(vw).contains(cx, cy) {
@@ -799,12 +805,13 @@ impl DesktopKioskWindowApp {
         match hit.kind {
             WidgetKind::Input | WidgetKind::CommandBar => {
                 let target = hit.bound_pointer.clone().map(FieldRef::Input);
-                if target.is_some() && self.focused_field() != target {
+                let fresh = target.is_some() && self.focused_field() != target;
+                if fresh {
                     self.unfocus();
                     self.runtime.host.chrome.focused_pointer = hit.bound_pointer.clone();
                     self.field_focused();
                 }
-                self.click_in_field(cx, cy);
+                self.click_in_field(cx, cy, fresh);
                 self.request_redraw();
             }
             WidgetKind::Toggle | WidgetKind::Checkbox => {
@@ -1361,26 +1368,31 @@ impl DesktopKioskWindowApp {
                 self.record_turn_end();
             }
             Ok(()) => {
-                self.bar_prompt_pending = false;
+                let from_bar = std::mem::take(&mut self.bar_prompt_pending);
                 self.set_alert(
                     format!("The model answered without OpenUI lines ({})", self.stream_route),
                     2,
                 );
                 self.turn_failed(false);
-                self.focus_command_bar();
+                if from_bar {
+                    self.focus_command_bar();
+                }
             }
             Err(e) => {
-                self.bar_prompt_pending = false;
+                let from_bar = std::mem::take(&mut self.bar_prompt_pending);
                 eprintln!("SLIVER desktop: AI stream failed: {e}");
-                // The prompt stays in the bar, so Enter retries it.
                 self.set_alert(format!("AI error: {e}"), 2);
-                if self.repairing.take().is_some() && self.turn.is_some() {
+                let was_repair = self.repairing.take().is_some();
+                if was_repair && self.turn.is_some() {
                     // The prompt's own answer arrived; only its repair failed: keep the answer.
                     self.record_turn_end();
                 } else {
                     self.turn_failed(lines > 0);
                 }
-                self.focus_command_bar();
+                // The prompt stays in the bar with the focus, so Enter sends it again.
+                if from_bar && !was_repair {
+                    self.focus_command_bar();
+                }
             }
         }
 
