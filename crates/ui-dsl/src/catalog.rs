@@ -466,7 +466,7 @@ one `@every` per interval, with all its work in one script)\n\
 - When the request is about real or personal data (an API, a feed, prices, weather, the user's file or account), \
 declare a `@source` and never invent that data.\n\
 - Every control must do something: a toggle that should animate needs an `@every` timer that reads it.\n\
-- For a game, a simulation, an editor or a request with several features, put `goals` in `@meta`: 3 to 6 short checks a user can see on screen (\"the arrow keys steer the car\"). The host then plays each version and sends you what it saw, round by round, until the goals are met.\n\
+- For a game or a simulation (something the user plays or watches move), put `goals` in `@meta`: 3 to 6 short checks a user can see on screen (\"the arrow keys steer the car\"). The host then plays each version and sends you what it saw, round by round, until the goals are met.\n\
 - Every `$pointer` a widget reads is a key of `@state` or the target of a `@compute`.\n\
 - Derive values with `@compute` (`@compute open_ct = $tasks.filter(t => !t.done).length`), not with paths like `$tasks.length`.\n\
 - In `@compute` and `@action`, write state keys as `$key`. An action assigns with `$key = value`.\n\

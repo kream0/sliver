@@ -72,7 +72,10 @@ impl BuildLoop {
         let changed = source != self.last_source;
         self.last_source = source.to_string();
         // a game without goals that fails its playtest still gets the rounds
-        let goals: Vec<String> = if goals.is_empty() && report.play.game && !report.play.failures.is_empty() {
+        let goals: Vec<String> = if report.play.offline {
+            // the host cannot play it: rounds would be blind
+            Vec::new()
+        } else if goals.is_empty() && report.play.game && !report.play.failures.is_empty() {
             vec![self.prompt.clone()]
         } else {
             goals.to_vec()

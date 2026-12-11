@@ -20,6 +20,8 @@ pub struct PlayReport {
     pub failures: Vec<String>,
     /// the workspace reads `$keys`
     pub game: bool,
+    /// `@source` or `@input`: the copy has none of their values
+    pub offline: bool,
 }
 
 struct Button {
@@ -129,7 +131,8 @@ pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
     report.failures.extend(errors);
     // the copy has no source data and no typed values: its failures prove nothing
     let arena = rt.host.arena();
-    if !arena.sources.is_empty() || !arena.inputs.is_empty() {
+    report.offline = !arena.sources.is_empty() || !arena.inputs.is_empty();
+    if report.offline {
         let moved: Vec<String> = report.failures.drain(..).map(|f| format!("Not counted (no source data in the copy): {f}")).collect();
         report.facts.extend(moved);
     }

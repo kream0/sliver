@@ -155,3 +155,12 @@ fn widgets_that_contain_each_other_do_not_hang() {
     rt.load_openui_document("root = Stack(children: [a])\na = Stack(children: [b])\nb = Stack(children: [a])\nc = Stack(children: [c])\n");
     let _ = rt.workspace_problems();
 }
+
+#[test]
+fn a_workspace_with_a_source_gets_no_blind_rounds() {
+    let mut r = BuildReport { pixels_known: true, ..Default::default() };
+    r.play.offline = true;
+    let goals = vec!["a goal".to_string()];
+    let mut lp = BuildLoop::new("weather");
+    assert!(matches!(lp.after("v1", &goals, &r, false), Step::Finish { revert: None }));
+}

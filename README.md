@@ -153,12 +153,12 @@ A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, 
 - **Navigation:** a click on a card shows that version. `Restore` adds a copy of an older version as the newest one. Nothing is deleted. A prompt sent from an older version uses that version as its base.
 - **Re-run / Edit:** `Re-run` sends the prompt of a card again from the same base. `Edit` puts the prompt in the bar first.
 - **Repairs:** after a generation, the host checks the workspace (parse errors, failing scripts, missing widgets) and sends one repair round to the model. The repair belongs to the same version.
-- **Build rounds for complex requests:** for a game, a simulation, an editor or a request with several features, the model writes `goals` in `@meta` (3 to 6 checks a user can see). After each answer, the host plays a copy of the workspace (see the playtest below) and sends the model a round: the goals, what it saw, and the problems to fix first. The model fixes them, improves the weakest goal, or answers `@done`.
+- **Build rounds for complex requests:** for a game or a simulation, the model writes `goals` in `@meta` (3 to 6 checks a user can see). After each answer, the host plays a copy of the workspace (see the playtest below) and sends the model a round: the goals, what it saw, and the problems to fix first. The model fixes them, improves the weakest goal, or answers `@done`.
   - The rounds stop when the model says `@done` with nothing left to fix, when a round changes nothing, after 4 rounds, or after `Esc`.
   - When the last round scored worse than an earlier one, the earlier one comes back.
   - A game without `goals` whose playtest fails gets the rounds too, with the prompt as its only goal.
   - Rounds go to the deep tier. The status shows `Round k of 4`, and the history card counts the automatic rounds.
-  - A request without `goals` and without problems still costs one call.
+  - A request without `goals` and without problems still costs one call. A workspace with `@source` or `@input` gets one repair round at most, because the copy the host plays has none of their values.
 - **Playtest:** the host loads a copy of the workspace with a simulated clock (`Date.now()` and a seeded `Math.random`). It runs the `@every` timers, clicks each button, then holds each key the code reads, from the same state with and without the key. It reports the state key names that changed, never their values, and these failures:
   - nothing moves over time, but the workspace reads `$keys` or has a `Start` button;
   - holding the keys changes no state;
