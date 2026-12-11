@@ -3,7 +3,7 @@
 //! timer is registered as a script action. The 3D example of the system prompt is a `Shader`.
 
 use serde_json::{Value, json};
-use sliver_os_shell::SliverRuntime;
+use sliver_os_shell::{DeploymentMode, HeadlessGpuSurfaceHost, SliverRuntime};
 use sliver_ui_dsl::frozen_system_prompt_prefix;
 
 const CUBE_LINES: &str = r##"@meta { title: "Cube viewer" }
@@ -85,3 +85,58 @@ fn prompt_3d_example_is_a_shader_without_problems() {
     assert!(rt.host.arena().nodes.values().any(|n| n.kind == sliver_ui_dsl::WidgetKind::Shader));
     assert_eq!(rt.workspace_problems(), Vec::<String>::new());
 }
+
+fn pixel_problems(doc: &str) -> Vec<String> {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot runtime");
+    rt.load_openui_document(doc);
+    rt.host.chrome.shader_time = 2.0;
+    let mut gpu = HeadlessGpuSurfaceHost::new(1280, 720, DeploymentMode::HeadlessGpuAppliance).expect("gpu");
+    rt.shader_probe_problems(&mut gpu.renderer, 1280, 720)
+}
+
+const LIVE_SHADER: &str = r#"@state { cpu: 40 }
+@shader a = """
+void mainImage(out vec4 c, in vec2 p) {
+    vec2 uv = p / iResolution.xy;
+    float r = length(uv - 0.5 - iDrag / iResolution.xy) - cpu() / 300.0;
+    c = vec4(vec3(smoothstep(0.01, 0.0, r)), 1.0);
+}
+"""
+"#;
+
+#[test]
+fn shader_pixels_follow_the_data_and_the_mouse() {
+    let doc = format!("{LIVE_SHADER}root = Stack(children: [Shader(name: \"a\", inputs: {{cpu: $cpu}}, height: 300)])\n");
+    assert_eq!(pixel_problems(&doc), Vec::<String>::new());
+}
+
+#[test]
+fn a_shader_that_ignores_its_data_and_the_mouse_is_reported_even_below_the_fold() {
+    let deaf = LIVE_SHADER.replace("- cpu() / 300.0", "- 0.1 + cpu() * 0.0").replace("iDrag / iResolution.xy", "iDrag * 0.0");
+    let texts = (0..40).map(|i| format!("Text(\"Line {i}\")")).collect::<Vec<_>>().join(", ");
+    let doc = format!("{deaf}root = Stack(children: [{texts}, Shader(name: \"a\", inputs: {{cpu: $cpu}}, height: 300)])\n");
+    let problems = pixel_problems(&doc);
+    assert!(problems.iter().any(|p| p.contains("pixels do not change when their values change")), "{problems:?}");
+    assert!(problems.iter().any(|p| p.contains("a drag or the wheel does not change")), "{problems:?}");
+}
+
+#[test]
+fn a_camera_inside_a_repeated_grid_shows_no_object() {
+    let doc = r#"@shader g = """
+float map(vec3 p) { vec3 q = (fract(p * 8.0) - 0.5) / 8.0; return slBox(q, vec3(0.03)); }
+void mainImage(out vec4 c, in vec2 p) {
+    vec3 ro;
+    vec3 rd;
+    slOrbitCamera(p, vec3(0.0), 5.0, ro, rd);
+    float t = 0.0;
+    vec3 col = mix(vec3(0.1, 0.1, 0.3), vec3(0.5, 0.4, 0.7), p.x / iResolution.x);
+    for (int i = 0; i < 64; i++) { float d = map(ro + rd * t); if (d < 0.001) { break; } t += d; }
+    c = vec4(col + 0.0 * t, 1.0);
+}
+"""
+root = Stack(children: [Shader(name: "g", height: 400)])
+"#;
+    let problems = pixel_problems(doc);
+    assert!(problems.iter().any(|p| p.contains("shows no object")), "{problems:?}");
+}
+

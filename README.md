@@ -195,14 +195,14 @@ root = Shader(name: "cell", inputs: {cpu: $cpu}, series: {cores: $cores}, height
   - operations: `slSmoothUnion`, `slRot`;
   - noise: `slNoise`, `slFbm`;
   - camera: `slOrbitCamera(fragCoord, target, distance, ro, rd)`, turned by a drag and moved closer by the wheel.
-- **Compile checks:** naga compiles the GLSL before the GPU sees it. A compile error, a missing `@shader` or a GPU refusal becomes a workspace problem with the line in the shader. The repair round sends it to the model.
+- **Compile checks:** naga compiles the GLSL before the GPU sees it. A compile error, a missing `@shader` or a GPU refusal becomes a workspace problem with the line in the shader and the cause naga gives. The repair round sends it to the model.
 - **Pixel checks:** after a generation, the host renders each shader offscreen, then again with other input values and after a drag and a wheel step. It reports these cases as problems, and the repair round sends them to the model:
   - the shader draws one flat color;
   - the shader gets data, but its pixels do not change when the data changes;
   - the shader reads the mouse, but a drag or the wheel does not change its pixels;
-  - a 3D scene moved with the mouse shows no object outline, only a smooth background.
+  - a ray-marched 3D scene (`slOrbitCamera`, or `ro` and `rd` rays) shows no object outline, only a smooth background.
 
-  The window, `sliver stream`, `sliver chain` and `sliver check --live` run these checks.
+  A shader box below the fold is scrolled into view for its checks. The window, `sliver stream`, `sliver chain` and `sliver check --live` run them.
 - **Window:** a visible shader is redrawn about every 16 ms. When frames take more than 150 ms four times in a row, the window stops the animation; a click in the shader starts it again. The window log gives the frame time every 10 s while a shader runs.
 - **Headless:** `sliver render` draws shaders at `iTime` = 2 s (`--time <s>` to change it).
 
