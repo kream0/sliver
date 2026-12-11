@@ -572,6 +572,7 @@ root = Stack(children: [Text(\"Drag to rotate, scroll to zoom.\"), Shader(name: 
 - The host fills `$keys` while keys are held: `$keys.ArrowLeft`, `$keys.ArrowRight`, `$keys.ArrowUp`, `$keys.ArrowDown`, `$keys.Space`, `$keys.Enter`, `$keys.Shift`, letters in lower case (`$keys.w`). Do not declare `keys` in `@state`.\n\
 - A button passes no argument: write one action per button, and a `Start` action that resets the run.\n\
 - Keep positions in `@state` as numbers and lists of objects, and give them to the `Shader` with `inputs` and `series` (`@compute obs_x = $obs.map(o => o.x)`), so the picture follows the game. A game view uses a fixed camera that follows the player, not `slOrbitCamera`.\n\
+- Frame the game view so the whole play area and the player stay inside the box: the player is never cut by the edge, and the ball or the target is large enough to see.\n\
 - Show the score, the state (\"Crashed: press Start\") and the controls.\n\
 \n\
 ## Example: a game played with the keys\n\

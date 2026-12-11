@@ -35,7 +35,9 @@ pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
     let before_play: BTreeSet<String> = rt.workspace_problems().into_iter().collect();
 
     let timers: Vec<(String, u64)> = rt.host.arena().timers.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    let buttons = buttons_in_order(&rt);
+    // buttons that empty or stop first and start last, so the end state shows the play
+    let mut buttons = buttons_in_order(&rt);
+    buttons.sort_by_key(|b| if is_stop(&b.label) { 0 } else if is_start(&b.label) { 2 } else { 1 });
     let reads_keys = source.contains("$keys");
     let keys: Vec<&str> = if reads_keys { KEYS.iter().copied().filter(|k| mentions_key(source, k)).collect() } else { Vec::new() };
     let mut report = PlayReport { game: reads_keys, ..Default::default() };
@@ -139,6 +141,12 @@ fn is_start(label: &str) -> bool {
     let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     l.contains("new game")
         || words.iter().any(|w| ["start", "play", "begin", "restart", "launch", "démarrer", "jouer", "commencer", "rejouer"].contains(w))
+}
+
+fn is_stop(label: &str) -> bool {
+    let l = label.to_lowercase();
+    l.split(|c: char| !c.is_alphanumeric())
+        .any(|w| ["clear", "reset", "stop", "pause", "delete", "remove", "empty", "effacer", "vider", "arrêter"].contains(&w))
 }
 
 fn mentions_key(source: &str, key: &str) -> bool {
