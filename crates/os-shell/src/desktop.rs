@@ -118,6 +118,8 @@ pub struct DesktopKioskWindowApp {
     canvas_drag: Option<CanvasDrag>,
     /// Wheel or pinch movement over a canvas, summed until the next frame: (canvas, x, y, delta).
     pending_wheel: Option<(HitRegion, f32, f32, f32)>,
+    /// Per source: the read plan last printed, and whether its last read succeeded.
+    source_log: BTreeMap<String, (String, bool)>,
     /// Next run of each `@every` timer, by action name.
     timer_due: BTreeMap<String, Instant>,
     /// Timers whose script failed: they stay stopped until the workspace changes.
@@ -190,6 +192,7 @@ impl DesktopKioskWindowApp {
             dragging_slider: None,
             canvas_drag: None,
             pending_wheel: None,
+            source_log: BTreeMap::new(),
             timer_due: BTreeMap::new(),
             timer_failed: BTreeSet::new(),
             sources: SourceManager::default(),
@@ -614,7 +617,12 @@ impl DesktopKioskWindowApp {
         }
         for (name, fingerprint, read) in starts {
             let Some(proxy) = self.proxy.clone() else { break };
-            println!("SLIVER sources: reading {name}: {read:?}");
+            // A source read every second would fill the log: only a new read plan is printed.
+            let logged = self.source_log.entry(name.clone()).or_default();
+            if logged.0 != fingerprint {
+                println!("SLIVER sources: reading {name}: {read:?}");
+                *logged = (fingerprint.clone(), false);
+            }
             self.tokio.spawn(async move {
                 let result = sliver_ai_bridge::sources::read_source(read).await;
                 let _ = proxy.send_event(DesktopEvent::SourceDone {
@@ -1225,7 +1233,12 @@ impl DesktopKioskWindowApp {
         }
         // A prompt taken from a "New" card starts a new workspace, as Cmd+Enter does.
         let force_new = std::mem::take(&mut self.next_new);
-        let evolve = evolve && !force_new && self.runtime.host.arena().root.is_some();
+        let has_root = self.runtime.host.arena().root.is_some();
+        if has_root && (!evolve || force_new) {
+            let why = if force_new { "prompt taken from a New card" } else { "Cmd or Ctrl held with Enter" };
+            println!("SLIVER desktop: new workspace ({why})");
+        }
+        let evolve = evolve && !force_new && has_root;
         self.repairing = None;
         self.bar_prompt_pending = true;
         self.turn = Some(PendingTurn {
@@ -1847,10 +1860,12 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 fingerprint,
                 result,
             } => {
-                match &result {
-                    Ok(_) => println!("SLIVER sources: {name} read"),
-                    Err(e) => eprintln!("SLIVER sources: {name}: {e}"),
+                // The first good read and a recovery are printed; a failure is printed by `on_result`.
+                let logged = self.source_log.entry(name.clone()).or_default();
+                if result.is_ok() && !logged.1 {
+                    println!("SLIVER sources: {name} read");
                 }
+                logged.1 = result.is_ok();
                 let failed = result.is_err();
                 self.sources
                     .on_result(&mut self.runtime, &name, &fingerprint, result);

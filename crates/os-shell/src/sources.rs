@@ -144,7 +144,11 @@ impl SourceManager {
             }
             Err(message) => {
                 let message = runtime.host.source_secrets.redact(message);
-                eprintln!("SLIVER sources: {name} failed: {message}");
+                let same = runtime.host.state.get(&format!("{name}_status")).and_then(Value::as_str) == Some("error")
+                    && runtime.host.state.get(&format!("{name}_error")).and_then(Value::as_str) == Some(message.as_str());
+                if !same {
+                    eprintln!("SLIVER sources: {name} failed: {message}");
+                }
                 values.insert(format!("{name}_status"), "error".into());
                 values.insert(format!("{name}_error"), message.into());
             }

@@ -493,6 +493,9 @@ fn parse_flag_u16(args: &[String], flag: &str) -> Option<u16> {
 /// Opens the native `winit` + `wgpu` window on a preset, an `.openui` file, or an AI-streamed intent.
 /// `DesktopKioskWindowApp::run` blocks: winit needs the main thread, which runs this `main` future.
 async fn run_desktop_window_cli(args: &[String]) -> Result<()> {
+    if let Some(path) = sliver_os_shell::logfile::tee_output() {
+        println!("SLIVER desktop: log in {}", path.display());
+    }
     let kiosk = args.iter().any(|a| a == "--kiosk");
     let prompt = parse_flag_str(args, "--prompt");
     let target = args.first().filter(|a| !a.starts_with("--"));

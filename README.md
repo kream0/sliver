@@ -184,6 +184,8 @@ A workspace reads real data with `@source` and asks the user for missing values 
 | `SLIVER_WORKSPACE_DIR` | Folder for saved workspaces (default `~/.sliver/workspaces`) |
 | `SLIVER_HISTORY_DIR` | Folder for session histories (default `~/.sliver/history`) |
 | `SLIVER_HISTORY=off` | Do not write session histories |
+| `SLIVER_LOG_DIR` | Folder for the window log `sliver.log`, a copy of what the window prints (default `~/.sliver/logs`, readable by your account only, 2 MB then rotated) |
+| `SLIVER_LOG=off` | Do not write the window log |
 | `SLIVER_<PROVIDER>_FAST_MODEL`, `SLIVER_<PROVIDER>_DEEP_MODEL` | Model of each tier, e.g. `SLIVER_DEEPSEEK_DEEP_MODEL=deepseek-v4-pro`, `SLIVER_OPENROUTER_FAST_MODEL=meta/muse-ember` |
 | `SLIVER_CONTEXT=transcript` | Send the old context (the log of every streamed line) instead of the folded state, for A/B tests |
 
