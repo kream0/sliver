@@ -387,6 +387,43 @@ impl SliverRuntime {
         self.problems_with(scrub_error)
     }
 
+    pub fn has_shader(&self) -> bool {
+        self.host.arena().nodes.values().any(|n| n.kind == sliver_ui_dsl::WidgetKind::Shader)
+    }
+
+    pub fn shader_probe_problems(&mut self, renderer: &mut sliver_renderer::SliverFrameRenderer, width: u32, height: u32) -> Vec<String> {
+        if !self.has_shader() {
+            return Vec::new();
+        }
+        let probes = match renderer.probe_shaders(&mut self.host, width, height) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("SLIVER shader: probe failed: {e:#}");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for p in probes {
+            let name = &p.name;
+            if p.flat {
+                out.push(format!("`@shader {name}` draws one flat color: it must vary with `fragCoord`, `iTime` and its inputs"));
+            }
+            if p.ignores_data {
+                out.push(format!(
+                    "`@shader {name}` gets `inputs` or `series`, but its pixels do not change when their values change: \
+let the data drive size, color, speed or shape (percents go from 0 to 100)"
+                ));
+            }
+            if p.ignores_pointer {
+                out.push(format!(
+                    "`@shader {name}` reads the mouse, but a drag or the wheel does not change its pixels: build the \
+camera or the view from `iDrag` and `iZoom`"
+                ));
+            }
+        }
+        out
+    }
+
     /// Lines the parser dropped that define nothing (`)`, `</tag>`, stray prose): not problems,
     /// but listed by `sliver check` so a cut statement stays visible.
     pub fn ignored_lines(&self) -> Vec<String> {

@@ -155,8 +155,8 @@ impl SliverFrameRenderer {
     }
 
     /// Renders a high-resolution PNG screenshot directly on the Vulkan/DX12/Metal GPU.
-    /// `@shader` names whose box comes out as one flat color at this frame.
-    pub fn flat_shaders(&mut self, host: &mut HostCore, width: u32, height: u32) -> Result<Vec<String>> {
+    pub fn probe_shaders(&mut self, host: &mut HostCore, width: u32, height: u32) -> Result<Vec<crate::shader::ShaderProbe>> {
+        use crate::shader::{ShaderProbe, changed_share, is_flat, with_other_data, with_other_pointer};
         self.atlas.set_raster_scale(1.0);
         let guest_w = width - history_width(&host.chrome.history, width as f32) as u32;
         self.layout.scroll_y = host.chrome.scroll_y;
@@ -165,15 +165,25 @@ impl SliverFrameRenderer {
         if self.scene.shaders.is_empty() {
             return Ok(Vec::new());
         }
-        let rgba = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
-        Ok(self
-            .scene
-            .shaders
-            .iter()
-            .filter(|d| self.gpu.shader_failure(d.key).is_none())
-            .filter(|d| crate::shader::is_flat(&rgba, width, height, d.rect, TRUSTED_CHROME_HEIGHT))
-            .map(|d| d.name.clone())
-            .collect())
+        let base = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
+        let mut probes = Vec::new();
+        for i in 0..self.scene.shaders.len() {
+            let d = self.scene.shaders[i].clone();
+            if self.gpu.shader_failure(d.key).is_some() {
+                continue;
+            }
+            let flat = is_flat(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT);
+            let mut still = |other: crate::shader::ShaderDraw| -> Result<bool> {
+                let mut scene = self.scene.clone();
+                scene.shaders[i] = other;
+                let rgba = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &scene)?;
+                Ok(changed_share(&base, &rgba, width, height, d.rect, TRUSTED_CHROME_HEIGHT) < 0.002)
+            };
+            let ignores_data = d.inputs + d.series > 0 && still(with_other_data(&d))?;
+            let ignores_pointer = d.reads_pointer && still(with_other_pointer(&d))?;
+            probes.push(ShaderProbe { name: d.name.clone(), flat, ignores_data, ignores_pointer });
+        }
+        Ok(probes)
     }
 
     pub fn render_png_snapshot(

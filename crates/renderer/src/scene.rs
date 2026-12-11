@@ -112,7 +112,7 @@ const COL_CRIMSON: [f32; 4] = [0.937, 0.267, 0.267, 1.0];
 /// Compiled two-pass GPU frame:
 /// - `guest_instances`: hardware-scissor-clipped below `TRUSTED_CHROME_HEIGHT`
 /// - `trusted_chrome_instances`: rendered in a privileged unclipped host overlay pass
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CompiledGpuScene {
     pub guest_instances: Vec<GpuInstance>,
     pub trusted_chrome_instances: Vec<GpuInstance>,

@@ -130,6 +130,10 @@ pub struct DesktopKioskWindowApp {
     /// Animation stopped after slow frames; a click in a shader starts it again.
     shader_paused: bool,
     last_frame_at: Instant,
+    /// The window is hidden or covered: its frames wait for a drawable and do not count as slow.
+    occluded: bool,
+    /// Frames, worst and total drawing time since the last log line.
+    shader_frame_stats: (u32, Duration, Duration, Instant),
     /// Per source: the read plan last printed, and whether its last read succeeded.
     source_log: BTreeMap<String, (String, bool)>,
     /// Next run of each `@every` timer, by action name.
@@ -210,6 +214,8 @@ impl DesktopKioskWindowApp {
             shader_slow_frames: 0,
             shader_paused: false,
             last_frame_at: Instant::now(),
+            occluded: false,
+            shader_frame_stats: (0, Duration::ZERO, Duration::ZERO, Instant::now()),
             source_log: BTreeMap::new(),
             timer_due: BTreeMap::new(),
             timer_failed: BTreeSet::new(),
@@ -279,7 +285,20 @@ impl DesktopKioskWindowApp {
     /// GPU cannot draw in time must not freeze the window.
     fn after_frame(&mut self, took: Duration) {
         let has_shader = self.renderer.as_ref().is_some_and(|r| !r.scene.shaders.is_empty());
-        if has_shader && !self.shader_paused {
+        if has_shader && !self.shader_paused && !self.occluded {
+            let (frames, worst, total, since) = &mut self.shader_frame_stats;
+            *frames += 1;
+            *worst = (*worst).max(took);
+            *total += took;
+            if since.elapsed() >= Duration::from_secs(10) {
+                println!(
+                    "SLIVER shader: {frames} frames in {:.0} s, {:.1} ms on average, {:.1} ms at worst",
+                    since.elapsed().as_secs_f64(),
+                    total.as_secs_f64() * 1000.0 / f64::from(*frames),
+                    worst.as_secs_f64() * 1000.0
+                );
+                self.shader_frame_stats = (0, Duration::ZERO, Duration::ZERO, Instant::now());
+            }
             self.shader_slow_frames = if took > Duration::from_millis(150) { self.shader_slow_frames + 1 } else { 0 };
             if self.shader_slow_frames >= 4 {
                 self.shader_paused = true;
@@ -287,11 +306,20 @@ impl DesktopKioskWindowApp {
                 self.set_alert("Shader paused: each frame took too long. Click it to start it again.".to_string(), 1);
             }
         }
-        self.shader_animating = has_shader && !self.shader_paused;
+        self.shader_animating = has_shader && !self.shader_paused && !self.occluded;
     }
 
     fn scale_factor(&self) -> f64 {
         self.window.as_ref().map_or(1.0, |w| w.scale_factor())
+    }
+
+    fn all_problems(&mut self) -> Vec<String> {
+        let mut problems = self.runtime.workspace_problems();
+        let (vw, vh) = self.logical_viewport();
+        if let Some(renderer) = self.renderer.as_mut() {
+            problems.extend(self.runtime.shader_probe_problems(renderer, vw.max(1.0) as u32, vh.max(1.0) as u32));
+        }
+        problems
     }
 
     /// Viewport in logical pixels, as the layout sees it.
@@ -1490,10 +1518,14 @@ impl DesktopKioskWindowApp {
             .stream_started
             .take()
             .map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let problems = if result.is_ok() && lines > 0 && self.repairing.is_none() {
+            self.all_problems()
+        } else {
+            Vec::new()
+        };
         match result {
-            Ok(()) if lines > 0 && self.repairing.is_none() && !self.runtime.workspace_problems().is_empty() => {
+            Ok(()) if !problems.is_empty() => {
                 // One repair round: the model gets the problems the host found, never state values.
-                let problems = self.runtime.workspace_problems();
                 for p in &problems {
                     println!("SLIVER desktop: problem: {p}");
                 }
@@ -1508,7 +1540,7 @@ impl DesktopKioskWindowApp {
             Ok(()) if lines > 0 || self.repairing.is_some() => {
                 println!("SLIVER desktop: {lines} lines in {secs:.1} s with {}", self.stream_route);
                 if let Some(sent) = self.repairing.take() {
-                    let left = self.runtime.workspace_problems();
+                    let left = self.all_problems();
                     for p in &left {
                         println!("SLIVER desktop: problem left: {p}");
                     }
@@ -2111,6 +2143,15 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
             WindowEvent::ScaleFactorChanged { .. } => {
                 // Moved to a display with another density: `Resized` follows, then a redraw.
                 self.request_redraw();
+            }
+            WindowEvent::Occluded(hidden) => {
+                println!("SLIVER desktop: window {}", if hidden { "hidden" } else { "shown" });
+                self.occluded = hidden;
+                self.shader_slow_frames = 0;
+                self.shader_frame_stats = (0, Duration::ZERO, Duration::ZERO, Instant::now());
+                if !hidden {
+                    self.request_redraw();
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if let (Some(surface), Some(cfg), Some(renderer)) = (

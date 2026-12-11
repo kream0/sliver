@@ -264,6 +264,20 @@ async fn run_comprehensive_benchmarks(boot_t0: Instant) -> Result<()> {
     Ok(())
 }
 
+fn problems_with_pixels(rt: &mut SliverRuntime, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> Vec<String> {
+    let mut problems = rt.workspace_problems();
+    if rt.has_shader() {
+        if gpu.is_none() {
+            *gpu = HeadlessGpuSurfaceHost::new(1440, 900, DeploymentMode::HeadlessGpuAppliance).ok();
+        }
+        if let Some(g) = gpu.as_mut() {
+            rt.host.chrome.shader_time = 2.0;
+            problems.extend(rt.shader_probe_problems(&mut g.renderer, 1440, 900));
+        }
+    }
+    problems
+}
+
 async fn run_gpu_render_cli(args: &[String]) -> Result<()> {
     let target = args.first().map(String::as_str).unwrap_or("quant");
     let out_path = parse_flag_str(args, "--out")
@@ -369,7 +383,8 @@ async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
     );
     println!("SQLite Snapshot : persisted `last-streamed-app` in {save_us} us");
     // One repair round: the model gets the problems the host found (names and errors, no values).
-    let problems = rt.workspace_problems();
+    let mut gpu: Option<HeadlessGpuSurfaceHost> = None;
+    let problems = problems_with_pixels(&mut rt, &mut gpu);
     if patches > 0 && !problems.is_empty() {
         println!("Problems found  : {}", problems.len());
         for p in &problems {
@@ -381,7 +396,7 @@ async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
             .await
         {
             Ok((_, n)) => {
-                let left = rt.workspace_problems();
+                let left = problems_with_pixels(&mut rt, &mut gpu);
                 println!(
                     "Repair round    : {n} AST patches in {:.0} ms, {} problem(s) left",
                     t1.elapsed().as_secs_f64() * 1000.0,
@@ -429,6 +444,7 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
     let mut turns = Vec::new();
     // The same versions as the window keeps: `sliver render --history DIR/history.json` shows them.
     let mut history = sliver_os_shell::history::History::new();
+    let mut gpu: Option<HeadlessGpuSurfaceHost> = None;
     for (n, prompt) in prompts.iter().enumerate() {
         let t0 = Instant::now();
         let result = rt.stream_intent(prompt, false).await;
@@ -437,7 +453,7 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
             Err(e) => (String::new(), 0, Some(format!("{e:#}"))),
         };
         let mut repaired = false;
-        let problems = rt.workspace_problems();
+        let problems = problems_with_pixels(&mut rt, &mut gpu);
         if error.is_none() && !problems.is_empty() {
             repaired = rt.stream_intent(&sliver_os_shell::repair_prompt(&problems), false).await.is_ok();
         }
@@ -461,7 +477,7 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
             "repaired": repaired,
             "title": rt.host.arena().meta.title,
             "statements": state.lines().filter(|l| !l.trim().is_empty()).count(),
-            "problems": rt.workspace_problems(),
+            "problems": problems_with_pixels(&mut rt, &mut gpu),
         }));
         if error.is_some() {
             break;
@@ -846,14 +862,11 @@ async fn check_workspace_live(path: &str, args: &[String]) -> Result<serde_json:
         report["live"]["fixed_file"] = serde_json::Value::String(fixed);
     }
     rt.host.chrome.shader_time = 2.0;
-    let has_shader = rt.host.arena().nodes.values().any(|n| n.kind == sliver_ui_dsl::WidgetKind::Shader);
-    let mut flat = Vec::new();
-    if out.is_some() || has_shader {
+    let mut pixels = Vec::new();
+    if out.is_some() || rt.has_shader() {
         let mut gpu_host = HeadlessGpuSurfaceHost::new(1440, 900, DeploymentMode::HeadlessGpuAppliance)?;
         let _ = rt.render_frame(&mut gpu_host)?;
-        if has_shader {
-            flat = gpu_host.flat_shaders(&mut rt.host)?;
-        }
+        pixels = rt.shader_probe_problems(&mut gpu_host.renderer, 1440, 900);
         if let Some(out) = out {
             gpu_host.export_png(&mut rt.host, std::path::Path::new(&out))?;
         }
@@ -861,9 +874,7 @@ async fn check_workspace_live(path: &str, args: &[String]) -> Result<serde_json:
     // Interactions with the data loaded: their errors count too.
     let probe = probe_interactions(&mut rt).await;
     let mut after = rt.workspace_problems();
-    after.extend(flat.into_iter().map(|name| {
-        format!("`@shader {name}` draws one flat color: it must vary with `fragCoord`, `iTime` and its inputs")
-    }));
+    after.extend(pixels);
     // A source that never starts although its data arrived is a failure the user would see.
     after.extend(rt.stuck_sources().into_iter().map(|(source, key)| {
         format!("`@source {source}` never starts: `${key}` stays empty although its data has loaded")

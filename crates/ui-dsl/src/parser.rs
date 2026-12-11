@@ -150,9 +150,19 @@ impl StreamingParser {
 
         // GLSL is kept line by line, as written, until the closing `"""`.
         if let Some((head, mut code)) = self.shader_block.take() {
-            if trimmed == "\"\"\"" {
+            if let Some(last) = trimmed.strip_suffix("\"\"\"") {
+                if !last.trim().is_empty() {
+                    code.push_str(last.trim_end());
+                    code.push('\n');
+                }
                 let statement = format!("{head}\n{code}\"\"\"");
                 return Some(commit_statement(&mut self.arena, &statement, self.current_line_no));
+            }
+            // A missing `"""`: GLSL lines end with `;`, `{` or `}`, never start with `@`.
+            if trimmed.starts_with('@') || (starts_new_statement(trimmed) && !trimmed.ends_with(';')) {
+                let statement = format!("{head}\n{code}\"\"\"");
+                let closed = commit_statement(&mut self.arena, &statement, self.current_line_no - 1);
+                return self.process_raw_line_fresh(raw).or(Some(closed));
             }
             if !trimmed.starts_with("```") {
                 code.push_str(raw.trim_end());
@@ -1662,6 +1672,21 @@ mod shader_tests {
         let mut again = StreamingParser::new();
         again.parse_document(&folded);
         assert_eq!(again.arena.shaders["glow"].code, shader.code);
+    }
+
+    #[test]
+    fn a_shader_closes_on_a_glued_quote_or_on_the_next_statement() {
+        let mut parser = StreamingParser::new();
+        parser.parse_document("@shader a = \"\"\"\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }\"\"\"\nroot = Shader(name: \"a\")\n");
+        assert!(parser.arena.shaders["a"].code.ends_with("vec4(1.0); }\n"));
+        assert!(parser.arena.root.is_some());
+
+        let mut parser = StreamingParser::new();
+        parser.parse_document("@shader b = \"\"\"\nvoid mainImage(out vec4 c, in vec2 p) {\n    c = vec4(1.0);\n}\nroot = Stack(children: [Shader(name: \"b\")])\n@meta { title: \"T\" }\n");
+        assert!(parser.arena.shaders["b"].code.contains("c = vec4(1.0);"));
+        assert!(!parser.arena.shaders["b"].code.contains("root"));
+        assert!(parser.arena.root.is_some());
+        assert_eq!(parser.arena.meta.title.as_deref(), Some("T"));
     }
 
     #[test]

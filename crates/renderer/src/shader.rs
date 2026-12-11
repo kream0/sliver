@@ -205,6 +205,9 @@ fn compile_uncached(code: &str, iface: &ShaderInterface) -> Compiled {
 #[derive(Debug, Clone)]
 pub struct ShaderDraw {
     pub name: String,
+    pub inputs: usize,
+    pub series: usize,
+    pub reads_pointer: bool,
     pub at: usize,
     pub key: u64,
     pub module: Arc<naga::Module>,
@@ -277,6 +280,7 @@ pub fn emit_shader_widget(
         Some(def) => compile(&def.code, &iface).map(|m| (m, source_key(&def.code, &iface))),
         None => Err(format!("no `@shader {name}`")),
     };
+    let reads_pointer = shaders.get(&name).is_some_and(|d| ["iMouse", "iDrag", "iZoom"].iter().any(|k| d.code.contains(k)));
     let (module, key) = match compiled {
         Ok(ok) => ok,
         Err(e) => {
@@ -317,13 +321,80 @@ pub fn emit_shader_widget(
     uniform.mouse = [pointer.x, pointer.y, f32::from(u8::from(pointer.pressed)), 0.0];
     uniform.view = [pointer.drag_x, pointer.drag_y, pointer.zoom, 0.0];
 
-    let draw = ShaderDraw { name, at: out.len(), key, module, rect, uniform, data };
+    let draw = ShaderDraw {
+        name,
+        inputs: iface.values.len(),
+        series: iface.series.len(),
+        reads_pointer,
+        at: out.len(),
+        key,
+        module,
+        rect,
+        uniform,
+        data,
+    };
     if let Some(PropValue::StatePointer(_)) | Some(PropValue::List(_)) = node.named_props.get("overlay") {
         let commands = node.named_props.get("overlay").map(|p| state.resolve_prop(p)).unwrap_or(Value::Null);
         let view = node.named_props.get("view").map(|p| state.resolve_prop(p));
         crate::canvas::emit_overlay(&commands, rect, view.as_ref(), atlas, out);
     }
     Some(draw)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderProbe {
+    pub name: String,
+    pub flat: bool,
+    pub ignores_data: bool,
+    pub ignores_pointer: bool,
+}
+
+pub fn with_other_data(d: &ShaderDraw) -> ShaderDraw {
+    let mut o = d.clone();
+    for i in 0..d.inputs {
+        let v = &mut o.uniform.values[i / 4][i % 4];
+        *v = *v * 1.7 + 25.0;
+    }
+    let mut data = Vec::new();
+    for i in 0..d.series {
+        let (slot, lane) = (i / 2, (i % 2) * 2);
+        let (start, len) = (d.uniform.series[slot][lane] as usize, d.uniform.series[slot][lane + 1] as usize);
+        let values: Vec<f32> = if len == 0 {
+            (0..16).map(|k| 20.0 + 4.0 * k as f32).collect()
+        } else {
+            d.data[start..start + len].iter().map(|v| v * 1.7 + 25.0).collect()
+        };
+        o.uniform.series[slot][lane] = data.len() as u32;
+        o.uniform.series[slot][lane + 1] = values.len() as u32;
+        data.extend(values);
+    }
+    o.data = data;
+    o
+}
+
+pub fn with_other_pointer(d: &ShaderDraw) -> ShaderDraw {
+    let mut o = d.clone();
+    o.uniform.view = [d.uniform.view[0] + 160.0, d.uniform.view[1] + 90.0, d.uniform.view[2] * 1.6, 0.0];
+    o.uniform.mouse = [d.rect.width * 0.3, d.rect.height * 0.65, 1.0, 0.0];
+    o
+}
+
+pub fn changed_share(a: &[u8], b: &[u8], width: u32, height: u32, rect: LayoutBox, top: f32) -> f32 {
+    let x0 = (rect.x + 12.0).max(0.0) as u32;
+    let y0 = (rect.y + 12.0).max(top) as u32;
+    let x1 = ((rect.x + rect.width - 12.0).max(0.0) as u32).min(width);
+    let y1 = ((rect.y + rect.height - 12.0).max(0.0) as u32).min(height);
+    let (mut seen, mut changed) = (0u32, 0u32);
+    for y in (y0..y1).step_by(3) {
+        for x in (x0..x1).step_by(3) {
+            let i = ((y * width + x) * 4) as usize;
+            seen += 1;
+            if (0..3).any(|c| a[i + c].abs_diff(b[i + c]) > 10) {
+                changed += 1;
+            }
+        }
+    }
+    if seen == 0 { 1.0 } else { changed as f32 / seen as f32 }
 }
 
 /// True when the pixels of `rect` (inset from its rounded corners) hold one color: the shader
