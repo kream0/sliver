@@ -51,7 +51,12 @@ pub struct BuildLoop {
 
 impl BuildLoop {
     pub fn new(prompt: &str) -> Self {
-        Self { prompt: prompt.to_string(), round: 0, cap: MAX_ROUNDS, best: None, last_source: String::new() }
+        let cap = std::env::var("SLIVER_BUILD_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_ROUNDS);
+        Self { prompt: prompt.to_string(), round: 0, cap, best: None, last_source: String::new() }
+    }
+
+    pub fn best_source(&self) -> Option<&str> {
+        self.best.as_ref().map(|(_, s)| s.as_str())
     }
 
     /// Esc: no new round after the one running
@@ -67,7 +72,7 @@ impl BuildLoop {
         let changed = source != self.last_source;
         self.last_source = source.to_string();
         // a game without goals that fails its playtest still gets the rounds
-        let goals: Vec<String> = if goals.is_empty() && !report.play.failures.is_empty() {
+        let goals: Vec<String> = if goals.is_empty() && report.play.game && !report.play.failures.is_empty() {
             vec![self.prompt.clone()]
         } else {
             goals.to_vec()
@@ -87,11 +92,12 @@ impl BuildLoop {
             ""
         };
         eprintln!(
-            "SLIVER build: round {} scored {score} ({} problem(s), {} play failure(s)), goals {}, done said {done_said}{}",
+            "SLIVER build: round {} scored {score} ({} problem(s), {} play failure(s)), goals {}, done said {done_said}, pixels {}{}",
             self.round,
             report.problems.len(),
             report.play.failures.len(),
             goals.len(),
+            if report.pixels_known { "checked" } else { "unknown" },
             if stop { format!(", stop: {why}") } else { String::new() }
         );
         if stop {

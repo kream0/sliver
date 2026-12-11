@@ -303,16 +303,32 @@ fn probe_pixels(rt: &mut SliverRuntime, gpu: &mut Option<HeadlessGpuSurfaceHost>
 async fn build_rounds(rt: &mut SliverRuntime, prompt: &str, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> u32 {
     use sliver_os_shell::build::{BuildLoop, Step, report};
     let mut lp = BuildLoop::new(prompt);
+    // SLIVER_ROUNDS_DIR: the source and the report of each round, for evaluations
+    let dump = std::env::var_os("SLIVER_ROUNDS_DIR").map(std::path::PathBuf::from);
     loop {
         let done_said = std::mem::take(&mut rt.host.parser.arena.done_said);
         let pixels = probe_pixels(rt, gpu);
         let rep = report(rt, pixels);
         let source = rt.host.arena().canonical_source();
         let goals = rt.host.arena().meta.goals.clone();
+        if let Some(d) = &dump {
+            let _ = std::fs::create_dir_all(d);
+            let _ = std::fs::write(d.join(format!("round{}.openui", lp.round)), &source);
+            let lines: Vec<String> = rep.play.facts.iter().map(|f| format!("fact: {f}"))
+                .chain(rep.play.failures.iter().map(|f| format!("failure: {f}")))
+                .chain(rep.problems.iter().map(|p| format!("problem: {p}")))
+                .chain([format!("goals: {}", goals.len()), format!("done said: {done_said}")])
+                .collect();
+            let _ = std::fs::write(d.join(format!("round{}.report.txt", lp.round)), lines.join("\n"));
+        }
         match lp.after(&source, &goals, &rep, done_said) {
             Step::Round(p) => {
-                let deep = !goals.is_empty() || !rep.play.failures.is_empty();
+                let deep = !goals.is_empty() || (rep.play.game && !rep.play.failures.is_empty());
                 if rt.stream_intent(&p, deep).await.is_err() {
+                    if let Some(src) = lp.best_source().map(str::to_string) {
+                        rt.host.state = sliver_host_core::ReactiveStateStore::new();
+                        rt.load_openui_document(&src);
+                    }
                     return lp.round;
                 }
             }
@@ -448,6 +464,7 @@ async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
     // Rounds: the model gets what the host found and saw (names and errors, no values).
     let mut gpu: Option<HeadlessGpuSurfaceHost> = None;
     if patches > 0 {
+        println!("Problems found  : {}", problems_with_pixels(&mut rt, &mut gpu).len());
         let t1 = Instant::now();
         let rounds = build_rounds(&mut rt, prompt, &mut gpu).await;
         let left = problems_with_pixels(&mut rt, &mut gpu);

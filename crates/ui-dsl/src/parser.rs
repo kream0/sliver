@@ -982,13 +982,37 @@ fn build_widget_node(
         })
     };
 
-    for &child_id in &children {
+    // a widget that would contain itself is dropped from the list: a cycle hangs the layout
+    let safe: Vec<NodeId> = children.iter().copied().filter(|&c| c != node_id && !contains(arena, c, node_id)).collect();
+    if safe.len() != children.len() {
+        if let Some(n) = arena.nodes.get_mut(node_id) {
+            n.children = safe.iter().copied().collect();
+        }
+    }
+    for &child_id in &safe {
         if let Some(child) = arena.nodes.get_mut(child_id) {
             child.parent = Some(node_id);
         }
     }
 
     Ok((node_id, resolved.kind, resolved_placeholder))
+}
+
+/// `target` is `from` or below it
+fn contains(arena: &UiTreeArena, from: NodeId, target: NodeId) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![from];
+    while let Some(id) = stack.pop() {
+        if id == target {
+            return true;
+        }
+        if seen.insert(id) {
+            if let Some(n) = arena.nodes.get(id) {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+    }
+    false
 }
 
 /// Registers or replaces the `@compute` that writes `target`.

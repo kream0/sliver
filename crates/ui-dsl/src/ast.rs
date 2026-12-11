@@ -515,7 +515,12 @@ impl UiTreeArena {
             node.revision += 1;
         }
         let mut cursor = self.nodes.get(node_id).and_then(|n| n.parent);
+        let mut steps = 0;
         while let Some(pid) = cursor {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
             if let Some(parent) = self.nodes.get_mut(pid) {
                 parent.dirty.insert(DirtyFlags::SUBTREE);
                 if flags.contains(DirtyFlags::LAYOUT) {

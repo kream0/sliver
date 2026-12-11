@@ -133,6 +133,7 @@ def main():
         (out / f"{n:02d}.log").write_text(log)
         m = re.search(r"Saved Workspace : (.+?) \(open it", log)
         before = re.search(r"Problems found  : (\d+)", log)
+        rounds = re.search(r"Build rounds    : (\d+)", log)
         if not m:
             results.append((n, prompt, False, f"no workspace saved (exit {run.returncode})", secs, "?"))
             continue
@@ -172,10 +173,11 @@ def main():
                     reasons.append(f"live: expected {live_expect}: {json.dumps(lc['live']['sources'])[:160]}")
             except (json.JSONDecodeError, KeyError) as e:
                 reasons.append(f"live check failed ({e}): {(lv.stderr or lv.stdout)[-160:]}")
-        results.append((n, prompt, not reasons, "; ".join(reasons) or "ok", secs, before.group(1) if before else "?"))
+        before_s = (before.group(1) if before else "?") + "/" + (rounds.group(1) if rounds else "?")
+        results.append((n, prompt, not reasons, "; ".join(reasons) or "ok", secs, before_s))
 
     passed = sum(1 for r in results if r[2])
-    print(f"\n{'#':>2}  {'result':6}  {'time':>6}  {'fixed':>5}  prompt  ->  detail")
+    print(f"\n{'#':>2}  {'result':6}  {'time':>6}  {'pb/rd':>5}  prompt  ->  detail")
     for n, prompt, ok, detail, secs, before in results:
         note = " (source fixed by the AI)" if n in fixed_by_ai else ""
         print(f"{n:>2}  {'PASS' if ok else 'FAIL':6}  {secs:5.0f}s  {before:>5}  {prompt}  ->  {detail}{note}")

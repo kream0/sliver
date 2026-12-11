@@ -1543,6 +1543,7 @@ impl DesktopKioskWindowApp {
         // `Finished` clears `stream_active`; the bar keeps the progress until `StreamDone`.
         self.runtime.host.chrome.stream_active = true;
         if committed > 0 {
+            self.runtime.ensure_host_keys();
             self.runtime.host.chrome.stream_lines += committed;
             self.runtime.sandbox.evaluate_all_computes(&mut self.runtime.host);
             self.request_redraw();
@@ -1553,6 +1554,7 @@ impl DesktopKioskWindowApp {
         let tail = self.runtime.host.finalize_stream().len();
         self.runtime.host.chrome.stream_lines += tail;
         self.runtime.heal_state_lines();
+        self.runtime.ensure_host_keys();
         self.runtime.sandbox.evaluate_all_computes(&mut self.runtime.host);
         self.runtime.host.chrome.stream_active = false;
         self.timer_failed.clear();
@@ -1614,7 +1616,11 @@ impl DesktopKioskWindowApp {
                 eprintln!("SLIVER desktop: AI stream failed: {e}");
                 self.set_alert(format!("AI error: {e}"), 2);
                 let was_repair = self.repairing.take().is_some();
-                self.build = None;
+                // a round cut in the middle: the best complete version comes back
+                if let Some(src) = self.build.take().filter(|_| was_repair).and_then(|b| b.best_source().map(str::to_string)) {
+                    self.runtime.host.state = sliver_host_core::ReactiveStateStore::new();
+                    self.runtime.load_openui_document(&src);
+                }
                 if was_repair && self.turn.is_some() {
                     // The prompt's own answer arrived; only its repair failed: keep the answer.
                     self.record_turn_end();
@@ -1651,7 +1657,7 @@ impl DesktopKioskWindowApp {
         match lp.after(&source, &goals, &report, done_said) {
             crate::build::Step::Round(prompt) => {
                 self.repairing = Some(report.score());
-                self.stream_deep = !goals.is_empty() || !report.play.failures.is_empty();
+                self.stream_deep = !goals.is_empty() || (report.play.game && !report.play.failures.is_empty());
                 self.build = Some(lp);
                 Some(prompt)
             }

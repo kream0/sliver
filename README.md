@@ -166,6 +166,8 @@ A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, 
 
   It also reports a button that calls an action with parameters (a button passes no argument).
 
+  Failures of a workspace with `@source` or `@input` are reported as facts only: the copy has no loaded data and no typed values. A failing playtest escalates to build rounds only when the workspace reads `$keys`.
+
 ### Data sources
 
 A workspace reads real data with `@source` and asks the user for missing values with `@input`:
@@ -237,6 +239,8 @@ root = Shader(name: "cell", inputs: {cpu: $cpu}, series: {cores: $cores}, height
 | `SLIVER_LOG_DIR` | Folder for the window log `sliver.log`, a copy of what the window prints (default `~/.sliver/logs`, readable by your account only, 2 MB then rotated) |
 | `SLIVER_LOG=off` | Do not write the window log |
 | `SLIVER_<PROVIDER>_FAST_MODEL`, `SLIVER_<PROVIDER>_DEEP_MODEL` | Model of each tier, e.g. `SLIVER_DEEPSEEK_DEEP_MODEL=deepseek-v4-pro`, `SLIVER_OPENROUTER_FAST_MODEL=meta/muse-ember` |
+| `SLIVER_BUILD_ROUNDS` | Most build rounds after an answer (default 4; `0` gives one-shot answers, for A/B tests) |
+| `SLIVER_ROUNDS_DIR` | `sliver stream` and `sliver chain` write the source and the host report of each round there |
 | `SLIVER_CONTEXT=transcript` | Send the old context (the log of every streamed line) instead of the folded state, for A/B tests |
 
 DeepSeek: the model is `deepseek-flash` (served by DeepSeek-V4.1-Flash). `deepseek-chat` and `deepseek-reasoner` are retired aliases of it. The fast tier uses it without reasoning, the deep tier with reasoning.

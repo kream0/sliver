@@ -383,6 +383,7 @@ impl SliverRuntime {
             .stream_intent_into_host(&mut self.host, prompt, force_deep_tier)
             .await?;
         self.heal_state_lines();
+        self.ensure_host_keys();
         self.sandbox.evaluate_all_computes(&mut self.host);
         Ok((route, count))
     }
@@ -644,7 +645,7 @@ undefined. Write one action without parameters per button, such as `@action {a}_
             Some(now) => format!(
                 "Date.now = function () {{ return {now}; }};\n\
                  Math.random = (function () {{ let s = {seed}; return function () {{ s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }}; }})();\n{script}",
-                seed = (now as u64 % 2_147_483_646) + 1
+                seed = ((now as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) % 2_147_483_646 + 1
             ),
             None => script,
         };

@@ -104,3 +104,54 @@ fn the_report_plays_the_canonical_source() {
     let r = report(&rt, Some(Vec::new()));
     assert!(r.score() >= 2, "{:?} {:?}", r.problems, r.play.failures);
 }
+
+#[test]
+fn a_query_button_without_a_timer_is_not_a_game() {
+    let src = r#"@state { q: "", rows: [] }
+@action run_query() = $rows = [1, 2]
+@action categories() = $q = "c"
+root = Stack(children: [Button("Run query", @run_query), Button("Categories", @categories), Text($q)])
+"#;
+    let (play, _) = playtest(src).expect("playtest");
+    assert!(play.failures.is_empty(), "{:?}", play.failures);
+    assert!(!play.game);
+}
+
+#[test]
+fn play_failures_without_keys_get_one_repair_not_four_rounds() {
+    let mut r = BuildReport { pixels_known: true, ..Default::default() };
+    r.play.failures.push("a timer fails".into());
+    let mut lp = BuildLoop::new("a dashboard");
+    assert!(matches!(lp.after("v1", &[], &r, false), Step::Round(_)));
+    assert!(matches!(lp.after("v2", &[], &r, false), Step::Finish { .. }));
+}
+
+#[test]
+fn a_done_line_sets_the_flag_and_leaves_the_workspace_unchanged() {
+    let mut parser = sliver_ui_dsl::StreamingParser::new();
+    parser.parse_document(DEAD_GAME);
+    let before = parser.arena.canonical_source();
+    assert!(!parser.arena.done_said);
+    parser.parse_document("@done\n");
+    assert!(parser.arena.done_said);
+    assert_eq!(parser.arena.canonical_source(), before);
+}
+
+#[test]
+fn a_workspace_streamed_line_by_line_gets_its_keys() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot");
+    for line in catalog_game().lines() {
+        rt.host.ingest_stream_chunk(&format!("{line}\n"));
+    }
+    rt.host.finalize_stream();
+    rt.ensure_host_keys();
+    assert!(rt.host.state.get("keys").is_some());
+    assert!(rt.run_transient_action(&rt.host.arena().timers.keys().next().unwrap().clone(), &serde_json::json!({})).is_ok());
+}
+
+#[test]
+fn widgets_that_contain_each_other_do_not_hang() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot");
+    rt.load_openui_document("root = Stack(children: [a])\na = Stack(children: [b])\nb = Stack(children: [a])\nc = Stack(children: [c])\n");
+    let _ = rt.workspace_problems();
+}

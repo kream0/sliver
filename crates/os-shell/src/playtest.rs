@@ -18,6 +18,8 @@ const KEYS: [&str; 13] = [
 pub struct PlayReport {
     pub facts: Vec<String>,
     pub failures: Vec<String>,
+    /// the workspace reads `$keys`
+    pub game: bool,
 }
 
 struct Button {
@@ -36,7 +38,7 @@ pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
     let buttons = buttons_in_order(&rt);
     let reads_keys = source.contains("$keys");
     let keys: Vec<&str> = if reads_keys { KEYS.iter().copied().filter(|k| mentions_key(source, k)).collect() } else { Vec::new() };
-    let mut report = PlayReport::default();
+    let mut report = PlayReport { game: reads_keys, ..Default::default() };
     let mut errors = BTreeSet::new();
 
     if timers.is_empty() {
@@ -123,12 +125,20 @@ pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
         }
     }
     report.failures.extend(errors);
+    // the copy has no source data and no typed values: its failures prove nothing
+    let arena = rt.host.arena();
+    if !arena.sources.is_empty() || !arena.inputs.is_empty() {
+        let moved: Vec<String> = report.failures.drain(..).map(|f| format!("Not counted (no source data in the copy): {f}")).collect();
+        report.facts.extend(moved);
+    }
     Ok((report, rt))
 }
 
 fn is_start(label: &str) -> bool {
     let l = label.to_lowercase();
-    ["start", "play", "go", "begin", "restart", "new game", "launch", "run"].iter().any(|w| l.contains(w))
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    l.contains("new game")
+        || words.iter().any(|w| ["start", "play", "begin", "restart", "launch", "démarrer", "jouer", "commencer", "rejouer"].contains(w))
 }
 
 fn mentions_key(source: &str, key: &str) -> bool {
