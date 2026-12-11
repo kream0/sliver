@@ -93,13 +93,116 @@ cargo build --release -p sliver-os-shell
 # 5. Stream an intent through the 2-Tier Model Router & persist to local SQLite
 ./target/release/sliver stream "architect a multi-panel security incident triage workspace"
 
-# 6. Launch Live HTTP + Vulkan GPU Studio API
+# 6. Launch Live HTTP + Vulkan GPU Studio API (it listens on all network interfaces)
 ./target/release/sliver studio --port 7878
+
+# 7. Open the desktop app (see section 5)
+./target/release/sliver gui
 ```
 
 ---
 
-## 5. Three OS Appliance Deployment Modes
+## 5. Desktop App (`sliver gui`)
+
+`sliver gui` opens a native window. You describe an interface in the command bar, the AI streams it in OpenUI Lang, and the window runs it locally.
+
+### Install and run
+
+```bash
+# Rust stable (edition 2024), then install the binary into ~/.cargo/bin
+cargo install --path crates/os-shell --locked --target-dir target
+
+# An AI key in the environment (or in the OS keychain, service `dev.sliver.runtime`).
+# The router uses the first key it finds: GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY,
+# GROQ_API_KEY, DEEPSEEK_API_KEY, XAI_API_KEY, then OLLAMA_HOST. Without a key, a local offline
+# generator answers. `sliver` does not read `.env` itself:
+set -a; source .env; set +a
+
+sliver gui                                  # empty workspace, the command bar has the focus
+sliver gui --prompt "3d cube I can rotate"  # open the window and stream this intent into it
+sliver gui workspace.openui                 # open a saved workspace (or a preset: quant, security, ai-os)
+sliver gui ~/.sliver/history/<session>.json # reopen a session with its versions
+```
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Change the workspace on screen with the prompt in the bar |
+| `Cmd+Enter` | Start a new workspace from the prompt |
+| `Cmd+K` | Focus the command bar |
+| `Esc` | Leave the field |
+| `Cmd+Y` | Show or hide the history column |
+| `Cmd+[` / `Cmd+]` (or `Cmd+Option+←` / `→`) | Show the previous or next version |
+| `Cmd+Z` / `Cmd+Shift+Z` | Undo or redo a change of the workspace state |
+| `Cmd+S` | Save the workspace to `~/.sliver/workspaces/` |
+
+A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, or `New workspace` while `Cmd` is held.
+
+### Prompts, versions and history
+
+- **Context of an edit:** the model gets the current workspace, with one statement per name (`sliver fold` prints it), and the new request. It does not get the earlier prompts or the earlier versions. The model answers with the statements it changes or adds; the others stay.
+- **Versions:** each prompt makes one version. The history column shows one card per version: the prompt, the mode (`New`, `Edit`, `Restore`), a summary of the changed statements, the model and the duration.
+- **Navigation:** a click on a card shows that version. `Restore` adds a copy of an older version as the newest one. Nothing is deleted. A prompt sent from an older version uses that version as its base.
+- **Re-run / Edit:** `Re-run` sends the prompt of a card again from the same base. `Edit` puts the prompt in the bar first.
+- **Repairs:** after a generation, the host checks the workspace (parse errors, failing scripts, missing widgets) and sends one repair round to the model. The repair belongs to the same version.
+
+### Data sources
+
+A workspace reads real data with `@source` and asks the user for missing values with `@input`:
+
+```text
+@input base = { label: "Base currency", placeholder: "EUR" }
+@source rates = { url: "https://api.frankfurter.app/latest?from={$base}", pick: "rates", every: 600 }
+@source tx = { file: "csv", label: "Bank export (CSV)" }
+@input gh = { label: "GitHub token", secret: true, host: "api.github.com" }
+@source repos = { url: "https://api.github.com/user/repos", headers: { Authorization: "Bearer {secret:gh}" } }
+```
+
+- **Setup panel:** the host draws a panel for each empty `@input` and each file source. A file can be dropped on the window.
+- **Network:** a source reads HTTPS `GET` JSON or CSV. The host refuses private and loopback addresses, and asks before the first request to each host.
+- **Secrets:** a `secret: true` value stays in memory. The host sends it only in a header, and only to its `host`.
+- **Automatic repairs:** when an API refuses a request (HTTP 4xx), the model gets the source name and the status code, once per source. When loaded data makes a widget fail, the model gets the error messages without their quoted parts, once per window.
+
+### What leaves the machine, and what is stored
+
+- **Sent to the AI provider:** the system prompt (catalog and rules), the workspace text and your prompt. Never the loaded data, the values you type in the workspace or the secrets.
+- **Stored locally:**
+  - `~/.sliver/workspaces/<title>.openui`: the latest workspace text, after each generation.
+  - `~/.sliver/history/<session>.json`: the versions and the prompts you typed. The file is readable by your account only (`0600`).
+
+### Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `SLIVER_WORKSPACE_DIR` | Folder for saved workspaces (default `~/.sliver/workspaces`) |
+| `SLIVER_HISTORY_DIR` | Folder for session histories (default `~/.sliver/history`) |
+| `SLIVER_HISTORY=off` | Do not write session histories |
+| `SLIVER_<PROVIDER>_FAST_MODEL`, `SLIVER_<PROVIDER>_DEEP_MODEL` | Model of each tier, e.g. `SLIVER_DEEPSEEK_DEEP_MODEL=deepseek-v4-pro` |
+| `SLIVER_CONTEXT=transcript` | Send the old context (the log of every streamed line) instead of the folded state, for A/B tests |
+
+DeepSeek: `deepseek-chat` and `deepseek-reasoner` are retired aliases of `deepseek-flash`. The fast tier uses `deepseek-flash` without reasoning, the deep tier with reasoning.
+
+### Checks and evaluations
+
+```bash
+sliver check workspace.openui                 # JSON report: content and problems
+sliver check workspace.openui --live --fill-default Paris --out shot.png   # after a real read of the sources
+sliver fold workspace.openui                  # the workspace with one statement per name
+sliver chain --out DIR "3d sphere" "3d cube" "add a cube on top of it"     # multi-turn session: vN.openui + history.json
+sliver render --history DIR/history.json --out shot.png                     # a session with its history column
+
+python3 -I scripts/eval-prompts.py --bin ~/.cargo/bin/sliver --out DIR   # 8 single prompts
+python3 -I scripts/eval-chains.py --bin ~/.cargo/bin/sliver --out DIR --runs 5   # multi-turn edit chains
+```
+
+The evaluations call the AI provider for real and use credit: `eval-chains.py` with 5 runs sends about 60 requests, `eval-prompts.py` about 15.
+
+`reports/` holds the research on context management behind the version and history design.
+
+---
+
+## 6. Three OS Appliance Deployment Modes
 
 - **Linux Bare-Metal DRM/KMS (`deploy/linux-kms/`):** `buildroot-sliver.defconfig` + `init-sliver-kms.sh` boots a `<45 MB` SquashFS appliance straight into `sliver boot --drm` (or single-app `cage` Wayland kiosk) with zero X11 overhead.
 - **Windows Shell Appliance (`deploy/windows-shell/Install-SliverShell.ps1`):** Configures Windows Shell Launcher v2 (`WESL_UserSetting`) to launch `sliver.exe boot --kiosk` on Win32 + DirectX 12 in place of `explorer.exe`.
