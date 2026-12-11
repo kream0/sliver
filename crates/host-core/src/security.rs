@@ -133,6 +133,9 @@ pub struct TrustedHostChromeState {
     pub status_alert: u8,
     #[serde(skip)]
     pub edit: TextCursor,
+    /// How far the workspace is scrolled down, in pixels; the renderer keeps it within the page.
+    #[serde(skip)]
+    pub scroll_y: f32,
     /// AST patches committed by the stream in progress, shown while `stream_active`.
     #[serde(default)]
     pub stream_lines: usize,
@@ -249,6 +252,7 @@ impl Default for TrustedHostChromeState {
             command_status: String::new(),
             status_alert: 0,
             edit: TextCursor::default(),
+            scroll_y: 0.0,
             stream_lines: 0,
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),

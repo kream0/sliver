@@ -53,7 +53,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         category: "layout",
         signature: "Scroll(child, max_h?: num)",
         a11y_role: "ScrollView",
-        summary: "GPU-clipped smooth scrolling viewport",
+        summary: "Plain column kept for older workspaces; the workspace scrolls by itself",
     },
     WidgetSpec {
         kind: WidgetKind::Card,
@@ -466,7 +466,8 @@ An argument cannot choose between widgets: `cond ? A(...) : B(...)` does not par
 JavaScript never builds widgets: `$items.map(t => Stack(...))` does not work. Give the data to `List(items: $rows, on_select: pick)` \
 or `VirtualTable(rows: $rows, columns: [...], on_select: pick)`, which draw one row per item. \
 Every other value is JSON: a Date becomes a string, so keep times as numbers (`Date.now()`) and call `new Date($t)` where you format them.\n\
-- The window is about 1440x850 px and does not scroll: keep the interface on one screen.\n\n\
+- The window is about 1440x850 px. The workspace scrolls when it is taller, so give charts, tables and canvases \
+the height they need, and put what matters most at the top. Never wrap content in `Scroll`: the page scrolls by itself.\n\n\
 ## Example\n\
 @meta { title: \"Reading list\" }\n\
 @state { books: [{ title: \"Dune\", author: \"Herbert\", done: false }, { title: \"Emma\", author: \"Austen\", done: true }, { title: \"Ulysses\", author: \"Joyce\", done: false }], query: \"\" }\n\

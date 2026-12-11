@@ -289,6 +289,10 @@ async fn run_gpu_render_cli(args: &[String]) -> Result<()> {
         panel.first = sliver_renderer::history_first_for_latest(panel, width as f32, height as f32);
     }
 
+    if let Some(px) = parse_flag_u32(args, "--scroll") {
+        rt.host.chrome.scroll_y = px as f32;
+    }
+
     if args.iter().any(|a| a == "--sources") {
         // One pass of the source manager without network: the setup panel and the waiting states.
         let mut manager = sliver_os_shell::sources::SourceManager::default();

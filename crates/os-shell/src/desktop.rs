@@ -34,7 +34,7 @@ use sliver_renderer::{
     input_text_box, scroll_to_caret, setup_field_text_box,
 };
 use sliver_host_core::TextCursor;
-use sliver_ui_dsl::{PropValue, UiNode, WidgetKind};
+use sliver_ui_dsl::{NodeId, PropValue, UiNode, WidgetKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -116,6 +116,9 @@ pub struct DesktopKioskWindowApp {
     /// Slider under a held left button: cursor moves update its value.
     dragging_slider: Option<HitRegion>,
     canvas_drag: Option<CanvasDrag>,
+    /// The canvas the user clicked in: it takes the wheel until the pointer leaves it, even when
+    /// the page can scroll.
+    canvas_engaged: Option<NodeId>,
     /// Wheel or pinch movement over a canvas, summed until the next frame: (canvas, x, y, delta).
     pending_wheel: Option<(HitRegion, f32, f32, f32)>,
     /// Per source: the read plan last printed, and whether its last read succeeded.
@@ -191,6 +194,7 @@ impl DesktopKioskWindowApp {
             modifiers: ModifiersState::empty(),
             dragging_slider: None,
             canvas_drag: None,
+            canvas_engaged: None,
             pending_wheel: None,
             source_log: BTreeMap::new(),
             timer_due: BTreeMap::new(),
@@ -843,6 +847,7 @@ impl DesktopKioskWindowApp {
             WidgetKind::Tabs => self.select_tab(&hit, cx, cy),
             WidgetKind::List => self.select_list_item(&hit, cy),
             WidgetKind::Canvas2D => {
+                self.canvas_engaged = Some(hit.node_id);
                 let last = self.canvas_point(&hit, cx, cy);
                 self.canvas_drag = Some(CanvasDrag {
                     hit,
@@ -905,7 +910,9 @@ impl DesktopKioskWindowApp {
     }
 
     /// Wheel and pinch over a canvas with an `on_wheel` action. `delta` > 0 means zoom in.
-    fn on_canvas_wheel(&mut self, delta: f32) {
+    /// Returns false when the canvas leaves the wheel to the page: a page that scrolls keeps the
+    /// wheel until the user clicks in the canvas. A pinch (`force`) always goes to the canvas.
+    fn on_canvas_wheel(&mut self, delta: f32, force: bool) -> bool {
         let (cx, cy) = self.cursor_pos;
         let hit = self.renderer.as_ref().and_then(|r| {
             r.layout
@@ -916,15 +923,36 @@ impl DesktopKioskWindowApp {
                 .cloned()
         });
         let Some(hit) = hit else {
-            return;
+            return false;
         };
         if self.canvas_action(&hit, "wheel").is_none() {
-            return;
+            return false;
+        }
+        if !force && self.page_overflow() > 0.0 && self.canvas_engaged != Some(hit.node_id) {
+            return false;
         }
         let (x, y) = self.canvas_point(&hit, cx, cy);
         let sum = self.pending_wheel.take().map_or(0.0, |w| w.3) + delta;
         self.pending_wheel = Some((hit, x, y, sum));
         self.request_redraw();
+        true
+    }
+
+    fn page_overflow(&self) -> f32 {
+        self.renderer.as_ref().map_or(0.0, |r| r.layout.overflow())
+    }
+
+    /// Scrolls the workspace by `dy` pixels (positive: towards the top of the page).
+    fn scroll_page(&mut self, dy: f32) -> bool {
+        let max = self.page_overflow();
+        let chrome = &mut self.runtime.host.chrome;
+        let next = (chrome.scroll_y - dy).clamp(0.0, max);
+        if (next - chrome.scroll_y).abs() < 0.01 {
+            return false;
+        }
+        chrome.scroll_y = next;
+        self.request_redraw();
+        true
     }
 
     /// Sends the drag and wheel movement gathered since the last frame, as one action call each.
@@ -1159,6 +1187,18 @@ impl DesktopKioskWindowApp {
         }
 
         match &event.logical_key {
+            Key::Named(key @ (NamedKey::PageDown | NamedKey::PageUp | NamedKey::Home | NamedKey::End))
+                if !self.text_focused() =>
+            {
+                let page = (self.logical_viewport().1 - TRUSTED_CHROME_HEIGHT).max(100.0) * 0.85;
+                let dy = match key {
+                    NamedKey::PageDown => -page,
+                    NamedKey::PageUp => page,
+                    NamedKey::Home => f32::MAX / 4.0,
+                    _ => -f32::MAX / 4.0,
+                };
+                self.scroll_page(dy);
+            }
             Key::Named(NamedKey::Escape) => {
                 if let Some(request_id) = self
                     .runtime
@@ -1258,6 +1298,8 @@ impl DesktopKioskWindowApp {
         };
 
         if !evolve {
+            self.runtime.host.chrome.scroll_y = 0.0;
+            self.canvas_engaged = None;
             // An empty document drops the current tree, so the router sees no workspace to evolve.
             self.runtime.host.state = sliver_host_core::ReactiveStateStore::new();
             self.runtime.load_openui_document("");
@@ -1912,17 +1954,28 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 if self.text_drag {
                     self.drag_in_field();
                 }
+                if let Some(id) = self.canvas_engaged {
+                    let (cx, cy) = self.cursor_pos;
+                    let inside = self.renderer.as_ref().is_some_and(|r| {
+                        r.layout.hit_regions.iter().any(|h| h.node_id == id && h.rect.contains(cx, cy))
+                    });
+                    if !inside && self.canvas_drag.is_none() {
+                        self.canvas_engaged = None;
+                    }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                     MouseScrollDelta::PixelDelta(p) => (p.y / self.scale_factor()) as f32,
                 };
-                if !self.on_history_wheel(dy) {
-                    self.on_canvas_wheel(dy);
+                if !self.on_history_wheel(dy) && !self.on_canvas_wheel(dy, false) {
+                    self.scroll_page(dy);
                 }
             }
-            WindowEvent::PinchGesture { delta, .. } => self.on_canvas_wheel(delta as f32 * 300.0),
+            WindowEvent::PinchGesture { delta, .. } => {
+                self.on_canvas_wheel(delta as f32 * 300.0, true);
+            }
             WindowEvent::DroppedFile(path) => self.on_file_dropped(path),
             WindowEvent::MouseInput {
                 state,

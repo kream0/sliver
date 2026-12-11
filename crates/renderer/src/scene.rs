@@ -146,6 +146,7 @@ pub fn compile_frame_scene(
             &mut scene.guest_instances,
             0,
         );
+        emit_scrollbar(host, layout, viewport_w as f32, viewport_h as f32, &mut scene.guest_instances);
     } else if !host.chrome.stream_active {
         // Empty workspace: one line that says what to do, in place of a demo.
         let hint = "Describe the interface you need in the bar above, then press Enter.";
@@ -173,6 +174,20 @@ pub fn compile_frame_scene(
         viewport_h as f32,
         &mut scene.trusted_chrome_instances,
     );
+}
+
+/// A thin bar at the right of a workspace taller than the window.
+fn emit_scrollbar(host: &HostCore, layout: &DirtyLayoutEngine, vw: f32, vh: f32, out: &mut Vec<GpuInstance>) {
+    let overflow = layout.overflow();
+    if overflow <= 0.5 {
+        return;
+    }
+    let right = vw - crate::layout::history_width(&host.chrome.history, vw);
+    let top = TRUSTED_CHROME_HEIGHT + 4.0;
+    let track = (vh - 4.0 - top).max(20.0);
+    let thumb = (track * track / (track + overflow)).max(28.0);
+    let y = top + (track - thumb) * (layout.scroll() / overflow).clamp(0.0, 1.0);
+    out.push(GpuInstance::solid_rect(right - 7.0, y, 4.0, thumb, 2.0, [1.0, 1.0, 1.0, 0.22]));
 }
 
 pub(crate) fn emit_text(

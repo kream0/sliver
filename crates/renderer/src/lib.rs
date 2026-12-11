@@ -109,8 +109,10 @@ impl SliverFrameRenderer {
         let t_layout = Instant::now();
         // The history column takes the right of the window; the workspace gets the rest.
         let guest_w = logical_w - history_width(&host.chrome.history, logical_w as f32) as u32;
+        self.layout.scroll_y = host.chrome.scroll_y;
         self.layout
             .resolve_layout(host.arena(), &host.state, guest_w, logical_h);
+        host.chrome.scroll_y = self.layout.scroll();
         let layout_us = t_layout.elapsed().as_micros() as u64;
 
         let t_scene = Instant::now();
@@ -164,8 +166,10 @@ impl SliverFrameRenderer {
         self.atlas.set_raster_scale(1.0);
         let t_layout = Instant::now();
         let guest_w = width - history_width(&host.chrome.history, width as f32) as u32;
+        self.layout.scroll_y = host.chrome.scroll_y;
         self.layout
             .resolve_layout(host.arena(), &host.state, guest_w, height);
+        host.chrome.scroll_y = self.layout.scroll();
         let layout_us = t_layout.elapsed().as_micros() as u64;
 
         let t_scene = Instant::now();

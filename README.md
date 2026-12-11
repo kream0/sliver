@@ -134,6 +134,7 @@ sliver gui ~/.sliver/history/<session>.json # reopen a session with its versions
 | `Esc` | Leave the field |
 | `Cmd+Y` | Show or hide the history column |
 | `Cmd+[` / `Cmd+]` (or `Cmd+Option+←` / `→`) | Show the previous or next version |
+| Wheel, `Page Up` / `Page Down`, `Home` / `End` | Scroll a workspace taller than the window. A canvas that zooms with the wheel takes it after a click inside it, until the pointer leaves it; a pinch always goes to the canvas |
 | `Cmd+Z` / `Cmd+Shift+Z` | Undo or redo a change of the workspace state (in a text field: undo the typing) |
 | `Cmd+S` | Save the workspace to `~/.sliver/workspaces/` |
 

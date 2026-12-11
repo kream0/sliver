@@ -186,6 +186,10 @@ pub struct DirtyLayoutEngine {
     pub layout_cache_hits: u64,
     /// Measures the labels of row items (`Button`, `Badge`, `Text`...), which have no intrinsic width.
     pub text: TextMetrics,
+    /// Scroll the host asks for; the workspace moves up by it, within `overflow`.
+    pub scroll_y: f32,
+    overflow: f32,
+    applied_scroll: f32,
 }
 
 impl Default for DirtyLayoutEngine {
@@ -206,7 +210,27 @@ impl DirtyLayoutEngine {
             layout_recomputed_count: 0,
             layout_cache_hits: 0,
             text: TextMetrics::default(),
+            scroll_y: 0.0,
+            overflow: 0.0,
+            applied_scroll: 0.0,
         }
+    }
+
+    /// How far the workspace reaches below the window, in pixels (0 when it fits).
+    pub fn overflow(&self) -> f32 {
+        self.overflow
+    }
+
+    /// The scroll applied at the last layout.
+    pub fn scroll(&self) -> f32 {
+        self.applied_scroll
+    }
+
+    fn place(&mut self, arena: &UiTreeArena, root_id: NodeId, scroll: f32) {
+        self.boxes.clear();
+        self.hit_regions.clear();
+        self.collect_absolute_boxes(arena, root_id, 0.0, TRUSTED_CHROME_HEIGHT - scroll, 0);
+        self.applied_scroll = scroll;
     }
 
     pub fn boxes(&self) -> &HashMap<NodeId, LayoutBox> {
@@ -242,6 +266,10 @@ impl DirtyLayoutEngine {
             && !any_layout_dirty
             && !self.boxes.is_empty()
         {
+            let scroll = self.scroll_y.clamp(0.0, self.overflow);
+            if (scroll - self.applied_scroll).abs() > 0.01 {
+                self.place(arena, root_id, scroll);
+            }
             self.layout_cache_hits += 1;
             return;
         }
@@ -285,7 +313,23 @@ impl DirtyLayoutEngine {
             },
         );
 
-        self.collect_absolute_boxes(arena, root_id, 0.0, TRUSTED_CHROME_HEIGHT, 0);
+        // The layout stays the one that fits the window; what reaches below it can be scrolled to.
+        self.place(arena, root_id, 0.0);
+        // The root box is the window itself; its content plus the bottom padding may reach further.
+        let bottom = self
+            .boxes
+            .iter()
+            .filter(|(id, _)| **id != root_id)
+            .map(|(_, b)| b.y + b.height)
+            .fold(0.0f32, f32::max);
+        self.overflow = (bottom + 16.0 - viewport_h as f32).max(0.0);
+        if self.overflow < 1.0 {
+            self.overflow = 0.0;
+        }
+        let scroll = self.scroll_y.clamp(0.0, self.overflow);
+        if scroll > 0.0 {
+            self.place(arena, root_id, scroll);
+        }
     }
 
     fn build_taffy_subtree(
