@@ -246,9 +246,16 @@ fn compile_uncached(code: &str, iface: &ShaderInterface) -> Compiled {
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
         .validate(&module)
         .map_err(|e| {
-            let place = e.spans().next().map(|(span, _)| at(*span)).unwrap_or_default();
-            let mut text = format!("{place}{}", e.into_inner());
-            text.truncate(300);
+            let place = e.spans().map(|(span, _)| at(*span)).filter(|p| !p.is_empty()).last().unwrap_or_default();
+            let inner = e.into_inner();
+            let mut text = format!("{place}{inner}");
+            let mut cause = std::error::Error::source(&inner);
+            while let Some(c) = cause {
+                text.push_str(": ");
+                text.push_str(&c.to_string());
+                cause = c.source();
+            }
+            text.truncate(400);
             text
         })?;
     Ok(Arc::new(module))
