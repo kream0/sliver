@@ -262,6 +262,7 @@ pub struct ShaderDraw {
     pub inputs: usize,
     pub series: usize,
     pub reads_pointer: bool,
+    pub ray_scene: bool,
     pub at: usize,
     pub key: u64,
     pub module: Arc<naga::Module>,
@@ -334,9 +335,9 @@ pub fn emit_shader_widget(
         Some(def) => compile(&def.code, &iface).map(|m| (m, source_key(&def.code, &iface))),
         None => Err(format!("no `@shader {name}`")),
     };
-    let reads_pointer = shaders
-        .get(&name)
-        .is_some_and(|d| ["iMouse", "iDrag", "iZoom", "slOrbitCamera"].iter().any(|k| d.code.contains(k)));
+    let code = shaders.get(&name).map_or("", |d| d.code.as_str());
+    let reads_pointer = ["iMouse", "iDrag", "iZoom", "slOrbitCamera"].iter().any(|k| code.contains(k));
+    let ray_scene = code.contains("slOrbitCamera") || (has_word(code, "ro") && has_word(code, "rd"));
     let (module, key) = match compiled {
         Ok(ok) => ok,
         Err(e) => {
@@ -382,6 +383,7 @@ pub fn emit_shader_widget(
         inputs: iface.values.len(),
         series: iface.series.len(),
         reads_pointer,
+        ray_scene,
         at: out.len(),
         key,
         module,
@@ -434,6 +436,12 @@ pub fn with_other_pointer(d: &ShaderDraw) -> ShaderDraw {
     o.uniform.view = [d.uniform.view[0] + 160.0, d.uniform.view[1] + 90.0, d.uniform.view[2] * 1.6, 0.0];
     o.uniform.mouse = [d.rect.width * 0.3, d.rect.height * 0.65, 1.0, 0.0];
     o
+}
+
+fn has_word(code: &str, word: &str) -> bool {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    code.match_indices(word)
+        .any(|(i, _)| !ident(code[..i].chars().next_back()) && !ident(code[i + word.len()..].chars().next()))
 }
 
 pub fn edge_count(rgba: &[u8], width: u32, height: u32, rect: LayoutBox, top: f32) -> u32 {

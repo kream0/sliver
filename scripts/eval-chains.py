@@ -59,7 +59,7 @@ SCENARIOS = [
         "turns": ["3d sphere", "3d cube", "3d pyramid", "add a cube on top of it"],
         "checks": [
             ("the title does not go back to the sphere", lambda t, title: "sphere" not in title),
-            # A shader keeps its name across edits: `@shader sphere` drawing a pyramid is fine.
+            # shader name kept across edits: `@shader sphere` drawing a pyramid is fine
             ("no sphere code is left", lambda t, title: "sphere" not in re.sub(r'(@shader |name: ")sphere\b', "", t)),
             ("a pyramid is still there", lambda t, title: any(w in t for w in ("pyramid", "apex"))),
             # The title says "cube" in any case, and the model names its variables freely (cube,

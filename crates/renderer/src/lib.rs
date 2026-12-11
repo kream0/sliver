@@ -159,19 +159,29 @@ impl SliverFrameRenderer {
         use crate::shader::{ShaderProbe, changed_share, edge_count, is_flat, with_other_data, with_other_pointer};
         self.atlas.set_raster_scale(1.0);
         let guest_w = width - history_width(&host.chrome.history, width as f32) as u32;
-        self.layout.scroll_y = host.chrome.scroll_y;
-        self.layout.resolve_layout(host.arena(), &host.state, guest_w, height);
-        compile_frame_scene(host, &self.layout, &mut self.atlas, width, height, &mut self.scene);
-        if self.scene.shaders.is_empty() {
-            return Ok(Vec::new());
-        }
-        let base = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
+        let (top, bottom) = (TRUSTED_CHROME_HEIGHT, height as f32);
+        let mut scroll = host.chrome.scroll_y;
         let mut probes = Vec::new();
-        for i in 0..self.scene.shaders.len() {
-            let d = self.scene.shaders[i].clone();
-            if self.gpu.shader_failure(d.key).is_some() {
+        let mut i = 0;
+        let mut scrolled_to = None;
+        loop {
+            self.layout.scroll_y = scroll;
+            self.layout.resolve_layout(host.arena(), &host.state, guest_w, height);
+            compile_frame_scene(host, &self.layout, &mut self.atlas, width, height, &mut self.scene);
+            let Some(d) = self.scene.shaders.get(i).cloned() else { break };
+            let outside = d.rect.y < top || d.rect.y + d.rect.height > bottom;
+            if outside && scrolled_to != Some(i) {
+                scrolled_to = Some(i);
+                scroll = (scroll + d.rect.y - top - 8.0).max(0.0);
                 continue;
             }
+            i += 1;
+            let visible = (d.rect.y + d.rect.height).min(bottom) - d.rect.y.max(top);
+            if visible < 48.0 || self.gpu.shader_failure(d.key).is_some() {
+                continue;
+            }
+            let i = i - 1;
+            let base = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
             let flat = is_flat(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT);
             let mut still = |other: crate::shader::ShaderDraw| -> Result<bool> {
                 let mut scene = self.scene.clone();
@@ -181,11 +191,11 @@ impl SliverFrameRenderer {
             };
             let ignores_data = d.inputs + d.series > 0 && still(with_other_data(&d))?;
             let ignores_pointer = d.reads_pointer && still(with_other_pointer(&d))?;
-            // A 3D scene moved with the mouse has object outlines; a smooth background alone means
-            // the camera misses the objects or sits inside them.
-            let no_shape = d.reads_pointer && !flat && edge_count(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT) < 12;
+            // ray-marched scene: outlines expected, a smooth background means the camera misses the objects
+            let no_shape = d.ray_scene && !flat && edge_count(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT) < 12;
             probes.push(ShaderProbe { name: d.name.clone(), flat, no_shape, ignores_data, ignores_pointer });
         }
+        self.layout.scroll_y = host.chrome.scroll_y;
         Ok(probes)
     }
 

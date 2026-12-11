@@ -130,9 +130,9 @@ pub struct DesktopKioskWindowApp {
     /// Animation stopped after slow frames; a click in a shader starts it again.
     shader_paused: bool,
     last_frame_at: Instant,
-    /// The window is hidden or covered: its frames wait for a drawable and do not count as slow.
+    /// hidden or covered window: frames wait for a drawable, not counted as slow
     occluded: bool,
-    /// Frames, worst and total drawing time since the last log line.
+    /// frames, worst and total time since the last log line
     shader_frame_stats: (u32, Duration, Duration, Instant),
     /// Per source: the read plan last printed, and whether its last read succeeded.
     source_log: BTreeMap<String, (String, bool)>,

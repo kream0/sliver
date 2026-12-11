@@ -158,8 +158,9 @@ impl StreamingParser {
                 let statement = format!("{head}\n{code}\"\"\"");
                 return Some(commit_statement(&mut self.arena, &statement, self.current_line_no));
             }
-            // A missing `"""`: GLSL lines end with `;`, `{` or `}`, never start with `@`.
-            if trimmed.starts_with('@') || (starts_new_statement(trimmed) && !trimmed.ends_with(';')) {
+            // missing """: GLSL lines never start with @, and a statement comes once the braces are closed
+            let closed_braces = code.matches('{').count() == code.matches('}').count();
+            if trimmed.starts_with('@') || (closed_braces && starts_new_statement(trimmed) && !trimmed.ends_with(';')) {
                 let statement = format!("{head}\n{code}\"\"\"");
                 let closed = commit_statement(&mut self.arena, &statement, self.current_line_no - 1);
                 return self.process_raw_line_fresh(raw).or(Some(closed));
@@ -1687,6 +1688,15 @@ mod shader_tests {
         assert!(!parser.arena.shaders["b"].code.contains("root"));
         assert!(parser.arena.root.is_some());
         assert_eq!(parser.arena.meta.title.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn a_wrapped_glsl_call_inside_a_function_stays_in_the_shader() {
+        let mut parser = StreamingParser::new();
+        parser.parse_document("@shader c = \"\"\"\nvoid mainImage(out vec4 o, in vec2 p) {\n    d = Grid(p,\n        0.5);\n    o = vec4(d);\n}\n\"\"\"\nroot = Shader(name: \"c\")\n");
+        assert!(parser.arena.shaders["c"].code.contains("d = Grid(p,"));
+        assert!(parser.arena.shaders["c"].code.contains("o = vec4(d);"));
+        assert!(parser.arena.root.is_some());
     }
 
     #[test]
