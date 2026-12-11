@@ -250,7 +250,7 @@ impl DesktopKioskWindowApp {
     fn dispatch(&mut self, event: UiEvent) {
         if let Err(e) = pollster::block_on(self.runtime.dispatch_event(event)) {
             eprintln!("SLIVER desktop: event failed: {e:#}");
-            self.set_status(format!("Action error: {e}"));
+            self.set_alert(format!("Action error: {e}"), 2);
         }
         self.request_redraw();
     }
@@ -261,6 +261,13 @@ impl DesktopKioskWindowApp {
             status.push('…');
         }
         self.runtime.host.chrome.command_status = status.replace('\n', " ");
+        self.runtime.host.chrome.status_alert = 0;
+    }
+
+    /// A status the user must see: 1 a warning, 2 an error.
+    fn set_alert(&mut self, text: String, level: u8) {
+        self.set_status(text);
+        self.runtime.host.chrome.status_alert = level;
     }
 
     fn unfocus(&mut self) {
@@ -710,7 +717,7 @@ impl DesktopKioskWindowApp {
             Ok(_) => true,
             Err(e) => {
                 eprintln!("SLIVER desktop: action {name} failed: {e:#}");
-                self.set_status(format!("Action {name} failed: {e}"));
+                self.set_alert(format!("Action {name} failed: {e}"), 2);
                 false
             }
         }
@@ -1074,6 +1081,7 @@ impl DesktopKioskWindowApp {
         let chrome = &mut self.runtime.host.chrome;
         chrome.stream_lines = 0;
         chrome.command_status.clear();
+        chrome.status_alert = 0;
 
         let job = self
             .runtime
@@ -1106,6 +1114,17 @@ impl DesktopKioskWindowApp {
     }
 
     fn on_stream_packet(&mut self, pkt: AiStreamPacket) {
+        match &pkt {
+            AiStreamPacket::Started { provider, model, .. } => {
+                self.stream_route = format!("{provider} :: {model}");
+            }
+            AiStreamPacket::Retry { failed, reason, next } => {
+                println!("SLIVER desktop: {failed} failed ({reason}), trying {next}");
+                self.set_alert(format!("{failed}: {reason} · trying {next}"), 1);
+                self.request_redraw();
+            }
+            _ => {}
+        }
         let committed = AiBridge::apply_stream_packet(&mut self.runtime.host, pkt);
         // `Finished` clears `stream_active`; the bar keeps the progress until `StreamDone`.
         self.runtime.host.chrome.stream_active = true;
@@ -1175,23 +1194,25 @@ impl DesktopKioskWindowApp {
             }
             Ok(()) => {
                 self.bar_prompt_pending = false;
-                self.set_status(format!(
-                    "The model answered without OpenUI lines ({})",
-                    self.stream_route
-                ));
+                self.set_alert(
+                    format!("The model answered without OpenUI lines ({})", self.stream_route),
+                    2,
+                );
                 self.turn_failed(false);
+                self.focus_command_bar();
             }
             Err(e) => {
                 self.bar_prompt_pending = false;
                 eprintln!("SLIVER desktop: AI stream failed: {e}");
                 // The prompt stays in the bar, so Enter retries it.
-                self.set_status(format!("AI error: {e}"));
+                self.set_alert(format!("AI error: {e}"), 2);
                 if self.repairing.take().is_some() && self.turn.is_some() {
                     // The prompt's own answer arrived; only its repair failed: keep the answer.
                     self.record_turn_end();
                 } else {
                     self.turn_failed(lines > 0);
                 }
+                self.focus_command_bar();
             }
         }
 
@@ -1252,7 +1273,7 @@ impl DesktopKioskWindowApp {
     /// declares, as when the file is opened.
     fn show_version(&mut self, index: usize) {
         if self.runtime.host.chrome.stream_active {
-            self.set_status("Wait for the AI to finish before you change the version".to_string());
+            self.set_alert("Wait for the AI to finish before you change the version".to_string(), 1);
             self.request_redraw();
             return;
         }
@@ -1464,7 +1485,7 @@ impl DesktopKioskWindowApp {
                 println!("SLIVER desktop: saved {}", path.display());
                 self.set_status(format!("Saved to {}", path.display()));
             }
-            Err(e) => self.set_status(format!("Save failed: {e}")),
+            Err(e) => self.set_alert(format!("Save failed: {e}"), 2),
         }
         self.request_redraw();
     }

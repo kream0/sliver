@@ -28,6 +28,7 @@ pub enum AiProvider {
     Groq,
     DeepSeek,
     Xai,
+    OpenRouter,
     Ollama,
     LocalSynthetic,
 }
@@ -41,6 +42,7 @@ impl AiProvider {
             Self::Groq => "Groq LPU",
             Self::DeepSeek => "DeepSeek",
             Self::Xai => "xAI",
+            Self::OpenRouter => "OpenRouter",
             Self::Ollama => "Ollama Local",
             Self::LocalSynthetic => "SLIVER Local Stream Engine",
         }
@@ -54,6 +56,7 @@ impl AiProvider {
             Self::Groq => Some("GROQ_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
             Self::Xai => Some("XAI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
             Self::Ollama | Self::LocalSynthetic => None,
         }
     }
@@ -137,6 +140,30 @@ impl TwoTierModelRouter {
         };
 
         let provider = self.select_available_provider(vault);
+        self.selection(provider, tier, score)
+    }
+
+    /// The configured providers in the order to try them, the first one being `route`'s choice.
+    /// The window falls back to the next one when a provider fails before its first line.
+    pub fn route_chain(
+        &self,
+        prompt: &str,
+        has_existing_workspace: bool,
+        force_deep: bool,
+        vault: &HostSecretVault,
+    ) -> Vec<RouteSelection> {
+        let first = self.route(prompt, has_existing_workspace, force_deep, vault);
+        let (tier, score) = (first.tier, first.complexity_score);
+        let mut chain = vec![first];
+        for candidate in self.cloud_order() {
+            if chain.iter().all(|r| r.provider != candidate) && provider_is_configured(candidate, vault) {
+                chain.push(self.selection(candidate, tier, score));
+            }
+        }
+        chain
+    }
+
+    fn selection(&self, provider: AiProvider, tier: ModelTier, score: u32) -> RouteSelection {
         let model_id = model_override(provider, tier)
             .unwrap_or_else(|| model_for_provider_and_tier(provider, tier).to_string());
         let rationale = match tier {
@@ -165,14 +192,7 @@ impl TwoTierModelRouter {
                 return pref;
             }
         }
-        for candidate in [
-            AiProvider::Gemini,
-            AiProvider::Anthropic,
-            AiProvider::OpenAi,
-            AiProvider::Groq,
-            AiProvider::DeepSeek,
-            AiProvider::Xai,
-        ] {
+        for candidate in self.cloud_order() {
             if provider_is_configured(candidate, vault) {
                 return candidate;
             }
@@ -181,6 +201,21 @@ impl TwoTierModelRouter {
             return AiProvider::Ollama;
         }
         AiProvider::LocalSynthetic
+    }
+}
+
+impl TwoTierModelRouter {
+    /// OpenRouter first (a free model), then DeepSeek, then the other cloud providers.
+    fn cloud_order(&self) -> [AiProvider; 7] {
+        [
+            AiProvider::OpenRouter,
+            AiProvider::DeepSeek,
+            AiProvider::Gemini,
+            AiProvider::Anthropic,
+            AiProvider::OpenAi,
+            AiProvider::Groq,
+            AiProvider::Xai,
+        ]
     }
 }
 
@@ -222,6 +257,7 @@ pub fn model_for_provider_and_tier(provider: AiProvider, tier: ModelTier) -> &'s
         // keeps it on.
         (AiProvider::DeepSeek, ModelTier::Fast) => "deepseek-flash",
         (AiProvider::DeepSeek, ModelTier::Deep) => "deepseek-flash",
+        (AiProvider::OpenRouter, _) => "meta/muse-ember-1.1:free",
         (AiProvider::Xai, ModelTier::Fast) => "grok-3-mini",
         (AiProvider::Xai, ModelTier::Deep) => "grok-3",
         (AiProvider::Ollama, ModelTier::Fast) => "qwen2.5-coder:7b",

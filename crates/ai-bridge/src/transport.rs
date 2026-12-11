@@ -3,7 +3,10 @@ use crate::router::{AiProvider, ModelTier, RouteSelection};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use genai::Client as GenAiClient;
+use genai::adapter::AdapterKind;
 use genai::chat::{CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent};
+use genai::resolver::{AuthData, Endpoint};
+use genai::{ModelIden, ModelSpec, ServiceTarget};
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -23,6 +26,12 @@ pub enum AiStreamPacket {
     TextDelta {
         chunk: String,
     },
+    /// `failed` sent nothing usable; the request goes to `next`.
+    Retry {
+        failed: String,
+        reason: String,
+        next: String,
+    },
     Finished {
         total_ms: f64,
         emitted_bytes: usize,
@@ -30,6 +39,23 @@ pub enum AiStreamPacket {
         tok_per_sec: f64,
     },
 }
+
+/// A failed attempt. `emitted`: text already reached the host, so another provider must not
+/// start over on top of it.
+#[derive(Debug)]
+pub struct AttemptError {
+    pub error: anyhow::Error,
+    pub emitted: bool,
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+/// A provider that sends nothing for this long has stalled (free models can queue for minutes).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Shared, long-lived HTTP/2 + `rustls` + `genai` transport pool keeping TCP/TLS handshakes warm.
 /// Cloning is cheap: both clients hold their pool behind an `Arc`, so clones share the warm connections.
@@ -73,6 +99,50 @@ impl SharedAiTransport {
         existing_dsl: Option<&str>,
         tx: mpsc::Sender<AiStreamPacket>,
     ) -> Result<()> {
+        self.attempt(route, None, cache_mgr, user_prompt, existing_dsl, tx)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// One request to one provider. `api_key` replaces the key genai reads from the environment
+    /// (the OS keychain holds it, or the provider has no genai environment variable).
+    pub async fn attempt(
+        &self,
+        route: &RouteSelection,
+        api_key: Option<&str>,
+        cache_mgr: &PromptCacheManager,
+        user_prompt: &str,
+        existing_dsl: Option<&str>,
+        tx: mpsc::Sender<AiStreamPacket>,
+    ) -> std::result::Result<(), AttemptError> {
+        let mut emitted_bytes = 0usize;
+        let result = self
+            .attempt_inner(route, api_key, cache_mgr, user_prompt, existing_dsl, tx, &mut emitted_bytes)
+            .await;
+        match result {
+            Ok(()) if emitted_bytes == 0 => Err(AttemptError {
+                error: anyhow::anyhow!("{} sent an empty answer", route.provider.name()),
+                emitted: false,
+            }),
+            Ok(()) => Ok(()),
+            Err(error) => Err(AttemptError {
+                error,
+                emitted: emitted_bytes > 0,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_inner(
+        &self,
+        route: &RouteSelection,
+        api_key: Option<&str>,
+        cache_mgr: &PromptCacheManager,
+        user_prompt: &str,
+        existing_dsl: Option<&str>,
+        tx: mpsc::Sender<AiStreamPacket>,
+        emitted_bytes: &mut usize,
+    ) -> Result<()> {
         let _ = tx
             .send(AiStreamPacket::Started {
                 provider: route.provider.name().to_string(),
@@ -82,6 +152,7 @@ impl SharedAiTransport {
             .await;
 
         if route.provider == AiProvider::LocalSynthetic {
+            *emitted_bytes = 1;
             return stream_local_synthetic(user_prompt, existing_dsl, tx).await;
         }
 
@@ -113,18 +184,34 @@ impl SharedAiTransport {
             chat_opts = chat_opts.with_reasoning_effort(genai::chat::ReasoningEffort::Zero);
         }
 
+        let model: ModelSpec = match (route.provider, api_key) {
+            (AiProvider::OpenRouter, Some(key)) => ModelSpec::from_target(ServiceTarget {
+                endpoint: Endpoint::from_static("https://openrouter.ai/api/v1/"),
+                auth: AuthData::from_single(key.to_string()),
+                model: ModelIden::new(AdapterKind::OpenRouter, route.model_id.as_str()),
+            }),
+            _ => ModelSpec::from_name(route.model_id.as_str()),
+        };
+
         let t0 = Instant::now();
-        let chat_res = self
-            .genai_client
-            .exec_chat_stream(&route.model_id, chat_req, Some(&chat_opts))
-            .await?;
+        let chat_res = tokio::time::timeout(
+            IDLE_TIMEOUT,
+            self.genai_client.exec_chat_stream(model, chat_req, Some(&chat_opts)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{} did not answer within {} s", route.provider.name(), IDLE_TIMEOUT.as_secs()))??;
 
         let mut stream = chat_res.stream;
         let mut saw_first = false;
-        let mut emitted_bytes = 0usize;
         let mut cached_tokens = 0u64;
 
-        while let Some(item) = stream.next().await {
+        loop {
+            let Some(item) = tokio::time::timeout(IDLE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("{} stalled for {} s", route.provider.name(), IDLE_TIMEOUT.as_secs()))?
+            else {
+                break;
+            };
             match item? {
                 ChatStreamEvent::Chunk(chunk) => {
                     if !saw_first {
@@ -135,7 +222,7 @@ impl SharedAiTransport {
                             })
                             .await;
                     }
-                    emitted_bytes += chunk.content.len();
+                    *emitted_bytes += chunk.content.len();
                     if tx
                         .send(AiStreamPacket::TextDelta {
                             chunk: chunk.content,
@@ -172,11 +259,11 @@ impl SharedAiTransport {
         }
 
         let total_s = t0.elapsed().as_secs_f64().max(0.001);
-        let approx_tokens = (emitted_bytes as f64) / 3.8;
+        let approx_tokens = (*emitted_bytes as f64) / 3.8;
         let _ = tx
             .send(AiStreamPacket::Finished {
                 total_ms: total_s * 1000.0,
-                emitted_bytes,
+                emitted_bytes: *emitted_bytes,
                 cached_prompt_tokens: cached_tokens,
                 tok_per_sec: approx_tokens / total_s,
             })

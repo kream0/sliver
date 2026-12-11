@@ -2052,6 +2052,42 @@ fn emit_history_column(
     }
 }
 
+/// An error or a warning at the bottom of the workspace: the bar may hold the prompt being typed.
+fn emit_status_toast(
+    chrome: &TrustedHostChromeState,
+    atlas: &mut GlyphAtlas,
+    guest_w: f32,
+    vh: f32,
+    out: &mut Vec<GpuInstance>,
+) {
+    let size = 13.5;
+    let w = (guest_w - 48.0).clamp(160.0, 760.0);
+    let max_chars = ((w - 40.0) / (size * 0.5)) as usize;
+    let lines = crate::layout::wrap_chars(&chrome.command_status, max_chars, 3);
+    let h = 24.0 + lines.len() as f32 * size * 1.5;
+    let x = ((guest_w - w) * 0.5).max(8.0);
+    let y = vh - h - 24.0;
+    if y < TRUSTED_CHROME_HEIGHT + 8.0 {
+        return;
+    }
+    let accent = if chrome.status_alert >= 2 { COL_CRIMSON } else { COL_AMBER };
+    out.push(GpuInstance::sdf_rect(x, y, w, h, 10.0, COL_CARD_TOP, COL_CARD_BTM, 1.5, accent));
+    out.push(GpuInstance::solid_rect(x + 12.0, y + 12.0, 3.0, h - 24.0, 1.5, accent));
+    for (i, line) in lines.iter().enumerate() {
+        emit_text(
+            out,
+            atlas,
+            line,
+            x + 26.0,
+            y + 12.0 + i as f32 * size * 1.5,
+            size,
+            w - 40.0,
+            FontFamily::SansRegular,
+            COL_TEXT_PRIMARY,
+        );
+    }
+}
+
 fn emit_trusted_host_chrome(
     chrome: &TrustedHostChromeState,
     atlas: &mut GlyphAtlas,
@@ -2097,6 +2133,10 @@ fn emit_trusted_host_chrome(
     // 3. Data the workspace needs: drawn by the host, over the workspace, under the modal.
     if chrome.setup.is_visible() {
         emit_setup_panel(chrome, atlas, vw - history_w, vh, out);
+    }
+
+    if chrome.status_alert > 0 && !chrome.command_status.is_empty() {
+        emit_status_toast(chrome, atlas, vw - history_w, vh, out);
     }
 
     // 3. Synchronous Tier-3 Zero-Trust Capability Approval Modal (if triggered)

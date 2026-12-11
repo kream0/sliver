@@ -113,9 +113,9 @@ cargo build --release -p sliver-os-shell
 cargo install --path crates/os-shell --locked --target-dir target
 
 # An AI key in the environment (or in the OS keychain, service `dev.sliver.runtime`).
-# The router uses the first key it finds: GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY,
-# GROQ_API_KEY, DEEPSEEK_API_KEY, XAI_API_KEY, then OLLAMA_HOST. Without a key, a local offline
-# generator answers. `sliver` does not read `.env` itself:
+# Order: OPENROUTER_API_KEY (meta/muse-ember-1.1:free), DEEPSEEK_API_KEY (deepseek-flash),
+# GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, XAI_API_KEY, then OLLAMA_HOST.
+# Without a key, a local offline generator answers. `sliver` does not read `.env` itself:
 set -a; source .env; set +a
 
 sliver gui                                  # empty workspace, the command bar has the focus
@@ -136,6 +136,8 @@ sliver gui ~/.sliver/history/<session>.json # reopen a session with its versions
 | `Cmd+[` / `Cmd+]` (or `Cmd+Option+←` / `→`) | Show the previous or next version |
 | `Cmd+Z` / `Cmd+Shift+Z` | Undo or redo a change of the workspace state |
 | `Cmd+S` | Save the workspace to `~/.sliver/workspaces/` |
+
+**Providers and fallback:** each request goes to the first configured provider. When it fails before its first line (HTTP error, rate limit, empty answer, 60 s without data), the next configured provider gets the same request, and a toast says so. When every provider fails, a red toast shows each error, and the prompt stays in the bar: `Enter` sends it again.
 
 A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, or `New workspace` while `Cmd` is held.
 
@@ -178,10 +180,12 @@ A workspace reads real data with `@source` and asks the user for missing values 
 | `SLIVER_WORKSPACE_DIR` | Folder for saved workspaces (default `~/.sliver/workspaces`) |
 | `SLIVER_HISTORY_DIR` | Folder for session histories (default `~/.sliver/history`) |
 | `SLIVER_HISTORY=off` | Do not write session histories |
-| `SLIVER_<PROVIDER>_FAST_MODEL`, `SLIVER_<PROVIDER>_DEEP_MODEL` | Model of each tier, e.g. `SLIVER_DEEPSEEK_DEEP_MODEL=deepseek-v4-pro` |
+| `SLIVER_<PROVIDER>_FAST_MODEL`, `SLIVER_<PROVIDER>_DEEP_MODEL` | Model of each tier, e.g. `SLIVER_DEEPSEEK_DEEP_MODEL=deepseek-v4-pro`, `SLIVER_OPENROUTER_FAST_MODEL=meta/muse-ember` |
 | `SLIVER_CONTEXT=transcript` | Send the old context (the log of every streamed line) instead of the folded state, for A/B tests |
 
-DeepSeek: `deepseek-chat` and `deepseek-reasoner` are retired aliases of `deepseek-flash`. The fast tier uses `deepseek-flash` without reasoning, the deep tier with reasoning.
+DeepSeek: the model is `deepseek-flash` (served by DeepSeek-V4.1-Flash). `deepseek-chat` and `deepseek-reasoner` are retired aliases of it. The fast tier uses it without reasoning, the deep tier with reasoning.
+
+OpenRouter: `meta/muse-ember-1.1:free` costs nothing, but OpenRouter limits free models (requests per minute and per day), and the free endpoint may keep prompts. Rate-limited requests go to the next provider.
 
 ### Checks and evaluations
 

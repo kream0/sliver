@@ -107,6 +107,10 @@ pub struct TrustedHostChromeState {
     /// Last host message shown in the command bar: stream result, error, saved file.
     #[serde(default)]
     pub command_status: String,
+    /// `command_status` needs attention: 1 a warning, 2 an error. The host then shows it in a
+    /// toast over the workspace, where the prompt being typed cannot hide it.
+    #[serde(skip)]
+    pub status_alert: u8,
     /// AST patches committed by the stream in progress, shown while `stream_active`.
     #[serde(default)]
     pub stream_lines: usize,
@@ -221,6 +225,7 @@ impl Default for TrustedHostChromeState {
             command_focused: false,
             focused_pointer: None,
             command_status: String::new(),
+            status_alert: 0,
             stream_lines: 0,
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),

@@ -32,6 +32,9 @@ pub struct AiBridge {
 /// without a borrow of the `HostCore`. The host applies the packets with `apply_stream_packet`.
 pub struct PreparedStream {
     pub route: RouteSelection,
+    /// The providers to try after `route`, in order, each with the key the vault holds for it.
+    fallbacks: Vec<(RouteSelection, Option<String>)>,
+    api_key: Option<String>,
     pub prompt: String,
     pub existing_dsl: Option<String>,
     transport: SharedAiTransport,
@@ -39,17 +42,47 @@ pub struct PreparedStream {
 }
 
 impl PreparedStream {
+    /// The routed provider, then its fallbacks.
+    pub fn routes(&self) -> Vec<RouteSelection> {
+        std::iter::once(self.route.clone())
+            .chain(self.fallbacks.iter().map(|(r, _)| r.clone()))
+            .collect()
+    }
+
     /// Streams the answer onto `tx`. Returns when the model ends, fails, or `tx` has no receiver.
+    /// A provider that fails before its first text hands the request to the next one, and a
+    /// `Retry` packet says so; a provider that fails after some text ends the stream.
     pub async fn run(self, tx: mpsc::Sender<AiStreamPacket>) -> Result<()> {
-        self.transport
-            .stream_openui(
-                &self.route,
-                &self.cache,
-                &self.prompt,
-                self.existing_dsl.as_deref(),
-                tx,
-            )
-            .await
+        let mut attempts = std::iter::once((self.route.clone(), self.api_key.clone()))
+            .chain(self.fallbacks.iter().cloned())
+            .peekable();
+        let mut failures: Vec<String> = Vec::new();
+        while let Some((route, key)) = attempts.next() {
+            let result = self
+                .transport
+                .attempt(&route, key.as_deref(), &self.cache, &self.prompt, self.existing_dsl.as_deref(), tx.clone())
+                .await;
+            let failure = match result {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            let reason = short_ai_error(&failure.to_string());
+            eprintln!("SLIVER ai: {} ({}) failed: {failure}", route.provider.name(), route.model_id);
+            failures.push(format!("{}: {reason}", route.provider.name()));
+            if failure.emitted || tx.is_closed() {
+                break;
+            }
+            if let Some((next, _)) = attempts.peek() {
+                let _ = tx
+                    .send(AiStreamPacket::Retry {
+                        failed: route.provider.name().to_string(),
+                        reason,
+                        next: next.provider.name().to_string(),
+                    })
+                    .await;
+            }
+        }
+        anyhow::bail!("{}", failures.join(" · "))
     }
 }
 
@@ -75,9 +108,16 @@ impl AiBridge {
     ) -> PreparedStream {
         // A workspace without `root` (a repair round) still sends its source to the model.
         let has_existing = host.arena().root.is_some() || !host.dsl_transcript.trim().is_empty();
-        let route = self
+        let mut chain = self
             .router
-            .route(prompt, has_existing, force_deep_tier, &host.vault);
+            .route_chain(prompt, has_existing, force_deep_tier, &host.vault)
+            .into_iter()
+            .map(|r| {
+                let key = r.provider.secret_key_name().and_then(|k| host.vault.get_for_host_transport(k));
+                (r, key)
+            });
+        let (route, api_key) = chain.next().expect("route_chain returns the routed provider first");
+        let fallbacks: Vec<_> = chain.collect();
 
         host.chrome.active_provider = format!("{} ({})", route.provider.name(), route.model_id);
         host.chrome.active_model_tier = route.tier.label().to_string();
@@ -85,6 +125,8 @@ impl AiBridge {
 
         PreparedStream {
             route,
+            fallbacks,
+            api_key,
             prompt: prompt.to_string(),
             // The current state, one statement per name: the raw transcript holds every old
             // version of each name, and the model may rebuild from a stale one.
@@ -102,7 +144,11 @@ impl AiBridge {
     /// Applies one stream packet to the host and returns the number of AST patches it committed.
     pub fn apply_stream_packet(host: &mut HostCore, pkt: AiStreamPacket) -> usize {
         match pkt {
-            AiStreamPacket::Started { .. } => 0,
+            AiStreamPacket::Started { provider, model, .. } => {
+                host.chrome.active_provider = format!("{provider} ({model})");
+                0
+            }
+            AiStreamPacket::Retry { .. } => 0,
             AiStreamPacket::FirstToken { ttft_ms } => {
                 host.chrome.last_ttft_ms = ttft_ms;
                 0
@@ -125,7 +171,7 @@ impl AiBridge {
         force_deep_tier: bool,
     ) -> Result<(RouteSelection, usize)> {
         let job = self.prepare_stream(host, prompt, force_deep_tier);
-        let route = job.route.clone();
+        let routes = job.routes();
         let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
 
         // The producer and the consumer run concurrently: the channel holds 64 packets, so a
@@ -134,15 +180,25 @@ impl AiBridge {
         let producer = job.run(tx);
         let consumer = async {
             let mut committed_patches = 0usize;
+            let mut answered = String::new();
             while let Some(pkt) = rx.recv().await {
+                if let AiStreamPacket::Started { provider, .. } = &pkt {
+                    answered = provider.clone();
+                }
                 committed_patches += Self::apply_stream_packet(host, pkt);
             }
-            committed_patches
+            (committed_patches, answered)
         };
 
-        let (produced, committed_patches) = tokio::join!(producer, consumer);
+        let (produced, (committed_patches, answered)) = tokio::join!(producer, consumer);
         host.chrome.stream_active = false;
         produced?;
+        // The provider that answered: a fallback when the routed one failed.
+        let route = routes
+            .iter()
+            .find(|r| r.provider.name() == answered)
+            .unwrap_or(&routes[0])
+            .clone();
 
         Ok((route, committed_patches))
     }
@@ -216,5 +272,60 @@ mod tests {
         assert!(!gated_res.executed);
         assert!(gated_res.pending_user_gate_id.is_some());
         assert!(host.chrome.pending_modal.is_some());
+    }
+}
+
+/// A provider error in one line: `HTTP 402 Payment Required: Insufficient Balance` rather than
+/// genai's full text, whose useful part (status and message) comes last.
+pub fn short_ai_error(text: &str) -> String {
+    let status = text
+        .split("status code '")
+        .nth(1)
+        .and_then(|r| r.split('\'').next())
+        .or_else(|| text.lines().find_map(|l| l.trim().strip_prefix("Status: ")))
+        .map(|st| {
+            // genai prints `401 Unauthorized Unauthorized`: the status already holds its reason.
+            let mut words: Vec<&str> = st.split_whitespace().collect();
+            words.dedup();
+            words.join(" ")
+        });
+    let message = text
+        .find('{')
+        .and_then(|i| {
+            let mut de = serde_json::Deserializer::from_str(&text[i..]).into_iter::<serde_json::Value>();
+            de.next().and_then(|v| v.ok())
+        })
+        .and_then(|v| {
+            let m = v.pointer("/error/message").or_else(|| v.get("message"))?;
+            // DeepSeek quotes the end of a refused key: it stays out of the window.
+            m.as_str().map(|m| m.split("Your api key").next().unwrap_or(m).trim_end_matches([',', ' ']).to_string())
+        });
+    let first_line = || {
+        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text).trim();
+        let mut short: String = line.chars().take(140).collect();
+        if line.chars().count() > 140 {
+            short.push('…');
+        }
+        short
+    };
+    match (status, message) {
+        (Some(s), Some(m)) => format!("HTTP {s}: {}", m.chars().take(120).collect::<String>()),
+        (Some(s), None) => format!("HTTP {s}"),
+        (None, Some(m)) => m.chars().take(140).collect(),
+        (None, None) => first_line(),
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::short_ai_error;
+
+    #[test]
+    fn a_provider_error_keeps_its_status_and_message() {
+        let text = "Web call failed for model 'deepseek-flash (adapter: DeepSeek)'.\nCause: Request failed with status code '402 Payment Required'. Response body:\n{\"error\":{\"message\":\"Insufficient Balance\",\"type\":\"unknown_error\"}}";
+        assert_eq!(short_ai_error(text), "HTTP 402 Payment Required: Insufficient Balance");
+        assert_eq!(short_ai_error("OpenRouter stalled for 60 s"), "OpenRouter stalled for 60 s");
+        let stream = "Web stream error for model 'meta/muse-ember-1.1:free (adapter: OpenRouter)'.\nCause: HTTP error.\nStatus: 401 Unauthorized\nBody: {\"error\":{\"message\":\"Missing Authentication header\",\"code\":401}}";
+        assert_eq!(short_ai_error(stream), "HTTP 401 Unauthorized: Missing Authentication header");
     }
 }
