@@ -3980,6 +3980,7 @@ dependencies = [
  "futures-util",
  "genai",
  "hex",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

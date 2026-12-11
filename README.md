@@ -159,10 +159,12 @@ A workspace reads real data with `@source` and asks the user for missing values 
 @input base = { label: "Base currency", placeholder: "EUR" }
 @source rates = { url: "https://api.frankfurter.app/latest?from={$base}", pick: "rates", every: 600 }
 @source tx = { file: "csv", label: "Bank export (CSV)" }
+@source sys = { system: "stats", every: 1, keep: 60 }
 @input gh = { label: "GitHub token", secret: true, host: "api.github.com" }
 @source repos = { url: "https://api.github.com/user/repos", headers: { Authorization: "Bearer {secret:gh}" } }
 ```
 
+- **This computer:** `system: "stats"` reads the CPU (total and per core), the memory (used as Activity Monitor counts it) and the load average, on the machine, without network or approval. `keep: N` keeps the last N reads in `$name_history` for charts over time.
 - **Setup panel:** the host draws a panel for each empty `@input` and each file source. A file can be dropped on the window.
 - **Network:** a source reads HTTPS `GET` JSON or CSV. The host refuses private and loopback addresses, and asks before the first request to each host.
 - **Secrets:** a `secret: true` value stays in memory. The host sends it only in a header, and only to its `host`.

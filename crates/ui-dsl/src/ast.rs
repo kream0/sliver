@@ -366,6 +366,12 @@ pub struct SourceDef {
     /// What the host shows when it asks for the file (`"Bank export (CSV)"`).
     #[serde(default)]
     pub label: Option<String>,
+    /// A reading of this computer instead of a URL: `"stats"` (CPU, memory, load).
+    #[serde(default)]
+    pub system: Option<String>,
+    /// The host keeps the last `keep` reads in `$name_history`, for charts over time.
+    #[serde(default)]
+    pub keep: Option<usize>,
     pub line: usize,
 }
 

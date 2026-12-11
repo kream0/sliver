@@ -122,6 +122,17 @@ impl SourceManager {
         let mut values = Map::new();
         match result {
             Ok(data) => {
+                if let Some(keep) = def.keep {
+                    let key = format!("{name}_history");
+                    let mut history = match runtime.host.state.get(&key) {
+                        Some(Value::Array(a)) => a.clone(),
+                        _ => Vec::new(),
+                    };
+                    history.push(data.clone());
+                    let extra = history.len().saturating_sub(keep);
+                    history.drain(..extra);
+                    values.insert(key, Value::Array(history));
+                }
                 values.insert(name.to_string(), data);
                 values.insert(format!("{name}_status"), "ok".into());
                 values.insert(format!("{name}_error"), "".into());
@@ -211,7 +222,7 @@ impl SourceManager {
             // Values the workspace computes itself, or that another source brings: they come later.
             .chain(runtime.host.arena().computes.values().map(|c| c.target.clone()))
             .chain(defs.keys().flat_map(|n| {
-                ["", "_status", "_error", "_updated", "_updated_ms"].map(|suffix| format!("{n}{suffix}"))
+                ["", "_status", "_error", "_updated", "_updated_ms", "_history"].map(|suffix| format!("{n}{suffix}"))
             }))
             .collect();
         let secret_field = |secret: &str, hosts: &BTreeMap<String, String>| {

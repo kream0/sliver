@@ -499,9 +499,15 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
                         Some(PropValue::StatePointer(p)) => format!("${}", p.trim_start_matches(['$', '/'])),
                         _ => text("url").unwrap_or_default(),
                     };
-                    if url.is_empty() && file.is_none() {
-                        return degrade_line(arena, line, line_no, "@source needs a `url` or `file`".to_string());
+                    let system = text("system").map(|s| s.to_ascii_lowercase());
+                    if url.is_empty() && file.is_none() && system.is_none() {
+                        return degrade_line(arena, line, line_no, "@source needs a `url`, `file` or `system`".to_string());
                     }
+                    let keep = map
+                        .get("keep")
+                        .and_then(PropValue::as_f64)
+                        .filter(|n| *n >= 1.0)
+                        .map(|n| (n as usize).min(1000));
                     let headers = match map.get("headers") {
                         Some(PropValue::Map(h)) => h
                             .iter()
@@ -513,7 +519,8 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
                         .get("every")
                         .and_then(PropValue::as_f64)
                         .filter(|s| *s > 0.0)
-                        .map(|s| (s as u64).max(10));
+                        // A local reading may refresh every second; a web API at most every 10 s.
+                        .map(|s| (s as u64).max(if system.is_some() { 1 } else { 10 }));
                     arena.sources.insert(
                         name.clone(),
                         SourceDef {
@@ -524,9 +531,14 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
                             headers,
                             file,
                             label: text("label"),
+                            system,
+                            keep,
                             line: line_no,
                         },
                     );
+                    if keep.is_some() {
+                        arena.initial_state.entry(format!("{name}_history")).or_insert(Value::Array(Vec::new()));
+                    }
                     // The data, its status and its error are state keys widgets can read at once.
                     for (key, value) in [
                         (name.clone(), Value::Null),

@@ -50,6 +50,11 @@ pub enum PlannedRead {
         path: PathBuf,
         pick: Option<String>,
     },
+    /// A reading of this computer (`"stats"`): no network, no approval.
+    System {
+        kind: String,
+        pick: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for PlannedRead {
@@ -60,6 +65,7 @@ impl std::fmt::Debug for PlannedRead {
                 write!(f, "GET {url} (headers: {names:?})")
             }
             Self::File { path, .. } => write!(f, "file {}", path.display()),
+            Self::System { kind, .. } => write!(f, "system {kind}"),
         }
     }
 }
@@ -84,6 +90,11 @@ impl PlannedRead {
                 h.update(path.to_string_lossy().as_bytes());
                 h.update(pick.as_deref().unwrap_or(""));
             }
+            Self::System { kind, pick } => {
+                h.update(b"system:");
+                h.update(kind.as_bytes());
+                h.update(pick.as_deref().unwrap_or(""));
+            }
         }
         hex::encode(&h.finalize()[..12])
     }
@@ -91,7 +102,7 @@ impl PlannedRead {
     pub fn host(&self) -> Option<&str> {
         match self {
             Self::Http { host, .. } => Some(host),
-            Self::File { .. } => None,
+            Self::File { .. } | Self::System { .. } => None,
         }
     }
 }
@@ -103,6 +114,15 @@ pub fn plan_source(
     secrets: &ScopedSecrets,
     chosen_file: Option<&Path>,
 ) -> SourcePlan {
+    if let Some(kind) = def.system.as_deref().filter(|_| def.url.trim().is_empty()) {
+        return match kind {
+            "stats" => SourcePlan::Ready(PlannedRead::System {
+                kind: kind.to_string(),
+                pick: def.pick.clone(),
+            }),
+            other => SourcePlan::Invalid(format!("unknown system reading \"{other}\": use \"stats\"")),
+        };
+    }
     if def.file.is_some() && def.url.trim().is_empty() {
         return match chosen_file {
             Some(path) => SourcePlan::Ready(PlannedRead::File {
@@ -370,6 +390,10 @@ async fn resolve_public(host: &str) -> Result<SocketAddr, String> {
 /// Performs a planned read and returns the picked JSON value.
 pub async fn read_source(plan: PlannedRead) -> Result<Value, String> {
     match plan {
+        PlannedRead::System { pick, .. } => {
+            let stats = crate::system_stats::read_system_stats().await?;
+            Ok(pick_path(stats, pick.as_deref()))
+        }
         PlannedRead::File { path, pick } => {
             let meta = tokio::fs::metadata(&path)
                 .await
@@ -617,6 +641,19 @@ pub fn pick_path(value: Value, path: Option<&str>) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_system_source_reads_this_computer_without_a_host_to_approve() {
+        let mut parser = sliver_ui_dsl::StreamingParser::new();
+        parser.parse_document("@source sys = { system: \"stats\", every: 1, keep: 30 }\nroot = Text($sys.cpu)\n");
+        let def = parser.arena.sources["sys"].clone();
+        assert_eq!((def.every_secs, def.keep), (Some(1), Some(30)));
+        assert_eq!(parser.arena.initial_state.get("sys_history"), Some(&json!([])));
+        match plan_source(&def, &Map::new(), &ScopedSecrets::default(), None) {
+            SourcePlan::Ready(read) => assert_eq!(read.host(), None),
+            other => panic!("{other:?}"),
+        }
+    }
 
     fn def(url: &str, headers: &[(&str, &str)]) -> SourceDef {
         SourceDef {

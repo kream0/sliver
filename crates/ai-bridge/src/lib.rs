@@ -2,6 +2,7 @@ pub mod mcp;
 pub mod prompt_cache;
 pub mod router;
 pub mod sources;
+pub mod system_stats;
 pub mod transport;
 
 pub use mcp::{

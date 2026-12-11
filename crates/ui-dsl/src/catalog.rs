@@ -485,6 +485,11 @@ stats = Grid(cols: 2, children: [Stat(label: \"Books\", value: $total), Stat(lab
 `{$key}` inserts one URL-encoded value, so write each query parameter in the template (`latitude={$lat}&longitude={$lon}`), \
 never a fragment such as `{$query}` holding `a=1&b=2`. Use the parameter names the API documents.\n\
 - `@source tx = { file: \"csv\", label: \"Bank export (CSV)\" }`: the user chooses a local file (CSV becomes a list of records).\n\
+- `@source sys = { system: \"stats\", every: 2, keep: 60 }`: this computer, read locally (no network, no approval): \
+`$sys.cpu` (percent, all cores), `$sys.cores` (percent per core), `$sys.core_count`, `$sys.mem_used_gb`, `$sys.mem_total_gb`, \
+`$sys.mem_percent`, `$sys.load` ([1, 5, 15] minutes). `every` may be 1 s here. `keep: N` keeps the last N reads in \
+`$sys_history` (oldest first), for a chart over time: `@compute cpu_series = ($sys_history || []).map(s => s.cpu)`. \
+For CPU, memory or load of this machine, always use this source: never invent or simulate them.\n\
 - `@input base = { label: \"Base currency\", placeholder: \"EUR\" }`: the host asks the user for it while it is empty. \
 Do not build your own form for an `@input`.\n\
 - Keys: `@input gh = { label: \"GitHub token\", secret: true, host: \"api.github.com\" }`, used only in a header: \
