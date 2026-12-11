@@ -262,7 +262,7 @@ main = VirtualTable($filtered_rows, ["Name", "Price", "Status"])
             .filter_map(|rest| rest.split_once('\n').map(|(_, body)| body))
             .filter_map(|body| body.split("\n\n").next())
             .collect();
-        assert_eq!(examples.len(), 2, "the prompt has two example sections");
+        assert_eq!(examples.len(), 3, "the prompt has three example sections");
         for example in examples {
             let mut parser = StreamingParser::new();
             parser.parse_document(example);

@@ -1,6 +1,8 @@
+pub mod build;
 pub mod desktop;
 pub mod history;
 pub mod platform;
+pub mod playtest;
 pub mod presets;
 pub mod sources;
 pub mod studio;
@@ -40,6 +42,8 @@ pub struct SliverRuntime {
     pub host: HostCore,
     pub sandbox: DualTierSandbox,
     pub ai: AiBridge,
+    /// playtest clock: `Date.now()` in timers and actions returns it
+    pub sim_clock_ms: Option<f64>,
 }
 
 impl SliverRuntime {
@@ -48,6 +52,7 @@ impl SliverRuntime {
             host: HostCore::new_in_memory()?,
             sandbox: DualTierSandbox::new()?,
             ai: AiBridge::new()?,
+            sim_clock_ms: None,
         })
     }
 
@@ -56,6 +61,7 @@ impl SliverRuntime {
             host: HostCore::open_with_db(db_path)?,
             sandbox: DualTierSandbox::new()?,
             ai: AiBridge::new()?,
+            sim_clock_ms: None,
         })
     }
 
@@ -84,6 +90,12 @@ impl SliverRuntime {
     }
 
     pub fn load_openui_document(&mut self, source: &str) -> usize {
+        let n = self.load_openui_document_only(source);
+        self.ensure_host_keys();
+        n
+    }
+
+    fn load_openui_document_only(&mut self, source: &str) -> usize {
         self.host.dsl_transcript.clear();
         self.host.parser = sliver_ui_dsl::StreamingParser::new();
         let patches = self.host.ingest_stream_chunk(source);
@@ -392,27 +404,43 @@ impl SliverRuntime {
     }
 
     pub fn shader_probe_problems(&mut self, renderer: &mut sliver_renderer::SliverFrameRenderer, width: u32, height: u32) -> Vec<String> {
+        self.shader_probe(renderer, width, height).unwrap_or_default()
+    }
+
+    /// What the shader pixels show at `iTime` 2 s, with the pointer as it is. `None` when the
+    /// offscreen render failed: the pixels are unknown, not clean.
+    pub fn shader_probe(&mut self, renderer: &mut sliver_renderer::SliverFrameRenderer, width: u32, height: u32) -> Option<Vec<String>> {
         if !self.has_shader() {
-            return Vec::new();
+            return Some(Vec::new());
         }
-        let probes = match renderer.probe_shaders(&mut self.host, width, height) {
+        let time = std::mem::replace(&mut self.host.chrome.shader_time, 2.0);
+        let probes = renderer.probe_shaders(&mut self.host, width, height);
+        self.host.chrome.shader_time = time;
+        let probes = match probes {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("SLIVER shader: probe failed: {e:#}");
-                return Vec::new();
+                return None;
             }
         };
         let mut out = Vec::new();
         for p in probes {
             let name = &p.name;
+            eprintln!(
+                "SLIVER shader: probe `{name}`: flat {}, no object {}, ignores data {}, ignores mouse {}",
+                p.flat, p.no_shape, p.ignores_data, p.ignores_pointer
+            );
+            // one flat color or no object explains the rest: report that alone
             if p.flat {
                 out.push(format!("`@shader {name}` draws one flat color: it must vary with `fragCoord`, `iTime` and its inputs"));
+                continue;
             }
             if p.no_shape {
                 out.push(format!(
                     "`@shader {name}` shows no object, only a smooth background: put the camera outside the objects, \
-looking at them, and repeat a shape with `fract` or `mod` only when many copies are asked for"
+looking at them, march far enough to reach them, and repeat a shape with `fract` or `mod` only when many copies are asked for"
                 ));
+                continue;
             }
             if p.ignores_data {
                 out.push(format!(
@@ -427,7 +455,7 @@ camera or the view from `iDrag` and `iZoom`"
                 ));
             }
         }
-        out
+        Some(out)
     }
 
     /// Lines the parser dropped that define nothing (`)`, `</tag>`, stray prose): not problems,
@@ -518,6 +546,26 @@ documents it, without the secret."
             };
             out.extend(shader_problems(node, &arena.shaders, &self.host.state));
         }
+        for id in &shown {
+            let Some(node) = arena.nodes.get(*id).filter(|n| n.kind == WidgetKind::Button) else {
+                continue;
+            };
+            let label = node.args.first().and_then(PropValue::as_str).unwrap_or("");
+            for p in node.args.iter().chain(node.named_props.values()) {
+                let PropValue::ActionRef(a) = p else { continue };
+                let a = a.trim_start_matches('@');
+                let Some(def) = arena.action_by_name.get(a).and_then(|&i| arena.actions.get(i)) else {
+                    continue;
+                };
+                if !def.params.is_empty() {
+                    out.push(format!(
+                        "`Button(\"{label}\")` calls `@{a}`, which takes `{}`: a button passes no argument, so it is \
+undefined. Write one action without parameters per button, such as `@action {a}_left() = ...`",
+                        def.params.join("`, `")
+                    ));
+                }
+            }
+        }
         for (target, error) in &self.host.compute_errors {
             // Inline expressions of a replaced line are no longer read by any widget.
             if target.starts_with("__expr_") && !roots.contains(target) {
@@ -549,7 +597,7 @@ documents it, without the secret."
             let declared = self.host.state.get(&root).is_some()
                 || arena.compute_by_target.contains_key(&root)
                 || arena.initial_state.contains_key(&root);
-            if !declared && !root.is_empty() {
+            if !declared && !root.is_empty() && root != "keys" {
                 out.push(format!("`${root}` is read by a widget but no @state key or @compute defines it"));
             }
         }
@@ -592,6 +640,14 @@ documents it, without the secret."
         let script = sliver_sandbox::heal_block_commas(&script);
         let script = sliver_sandbox::heal_nested_ifs(&script);
         let snap = sliver_sandbox::named_state_subset(&script, self.host.state.as_map());
+        let script = match self.sim_clock_ms {
+            Some(now) => format!(
+                "Date.now = function () {{ return {now}; }};\n\
+                 Math.random = (function () {{ let s = {seed}; return function () {{ s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }}; }})();\n{script}",
+                seed = (now as u64 % 2_147_483_646) + 1
+            ),
+            None => script,
+        };
         let res = self
             .sandbox
             .tier1_js
@@ -607,6 +663,17 @@ documents it, without the secret."
             }
         }
         Ok(true)
+    }
+
+    /// Seeds `$keys`, the keys held down, when the workspace reads it and declares nothing else
+    /// under that name.
+    pub fn ensure_host_keys(&mut self) {
+        let reads = self.host.arena().statements.iter().any(|s| s.contains("$keys"));
+        if reads && self.host.state.get("keys").is_none() {
+            let mut m = serde_json::Map::new();
+            m.insert("keys".to_string(), serde_json::json!({}));
+            self.set_host_values(m);
+        }
     }
 
     async fn execute_named_action(

@@ -446,7 +446,7 @@ pub fn frozen_system_prompt_prefix() -> String {
         "You are SLIVER UI Synthesizer. Emit ONLY streaming OpenUI Lang (A2UI v1.0 dialect). \
 Never wrap in markdown fences or prose. Every line MUST commit independently on `\\n`.\n\n\
 ## Grammar\n\
-1. `@meta { title: \"...\", capabilities: [\"...\"] }` (workspace header; the title names the window)\n\
+1. `@meta { title: \"...\", goals?: [\"...\"], capabilities: [\"...\"] }` (workspace header; the title names the window)\n\
 2. `@state { key: initial_value, ... }` (local state, one line)\n\
 3. `ident = Widget(args..., key: value)` (`root` is the entry node; forward refs allowed)\n\
 4. `@compute target = <JS expression over state keys>` (recomputed when a key it reads changes)\n\
@@ -466,6 +466,7 @@ one `@every` per interval, with all its work in one script)\n\
 - When the request is about real or personal data (an API, a feed, prices, weather, the user's file or account), \
 declare a `@source` and never invent that data.\n\
 - Every control must do something: a toggle that should animate needs an `@every` timer that reads it.\n\
+- For a game, a simulation, an editor or a request with several features, put `goals` in `@meta`: 3 to 6 short checks a user can see on screen (\"the arrow keys steer the car\"). The host then plays each version and sends you what it saw, round by round, until the goals are met.\n\
 - Every `$pointer` a widget reads is a key of `@state` or the target of a `@compute`.\n\
 - Derive values with `@compute` (`@compute open_ct = $tasks.filter(t => !t.done).length`), not with paths like `$tasks.length`.\n\
 - In `@compute` and `@action`, write state keys as `$key`. An action assigns with `$key = value`.\n\
@@ -565,6 +566,86 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
 \"\"\"\n\
 root = Stack(children: [Text(\"Drag to rotate, scroll to zoom.\"), Shader(name: \"scene\", height: 520)], gap: 12)\n\
 \n\
+\n\
+## Games and simulations\n\
+- One `@every 33` loop runs the game: it computes `dt` from `Date.now()`, reads `$keys`, moves things, checks collisions and updates the score. Nothing else moves the game.\n\
+- The host fills `$keys` while keys are held: `$keys.ArrowLeft`, `$keys.ArrowRight`, `$keys.ArrowUp`, `$keys.ArrowDown`, `$keys.Space`, `$keys.Enter`, `$keys.Shift`, letters in lower case (`$keys.w`). Do not declare `keys` in `@state`.\n\
+- A button passes no argument: write one action per button, and a `Start` action that resets the run.\n\
+- Keep positions in `@state` as numbers and lists of objects, and give them to the `Shader` with `inputs` and `series` (`@compute obs_x = $obs.map(o => o.x)`), so the picture follows the game. A game view uses a fixed camera that follows the player, not `slOrbitCamera`.\n\
+- Show the score, the state (\"Crashed: press Start\") and the controls.\n\
+\n\
+## Example: a game played with the keys\n\
+@meta { title: \"Lane racer\", goals: [\"the arrow keys move the car between the lanes\", \"blocks come down the road faster and faster\", \"hitting a block ends the run and shows the score\", \"Start begins a new run\"] }\n\
+@state { x: 0, obs: [], score: 0, best: 0, speed: 8, travel: 0, running: false, crashed: false, last: 0, spawn: 0 }\n\
+@compute obs_x = $obs.map(o => o.x)\n\
+@compute obs_z = $obs.map(o => o.z)\n\
+@compute status = $crashed ? \"Crashed: press Start\" : ($running ? \"Arrows or A/D to steer\" : \"Press Start\")\n\
+@action start() = { $x = 0; $obs = []; $score = 0; $speed = 8; $travel = 0; $spawn = 0; $crashed = false; $running = true; $last = Date.now() }\n\
+@every 33 = {\n\
+  const now = Date.now(); const dt = Math.min(0.05, $last ? (now - $last) / 1000 : 0.033); $last = now;\n\
+  if ($running) {\n\
+    const k = $keys || {};\n\
+    if (k.ArrowLeft || k.a) $x = Math.max(-1, $x - 2.5 * dt);\n\
+    if (k.ArrowRight || k.d) $x = Math.min(1, $x + 2.5 * dt);\n\
+    $speed = Math.min(22, $speed + 0.25 * dt); $travel = $travel + $speed * dt; $spawn = $spawn - dt;\n\
+    const obs = $obs.map(o => ({ x: o.x, z: o.z - $speed * dt })).filter(o => o.z > -3);\n\
+    if ($spawn <= 0) { obs.push({ x: [-1, 0, 1][Math.floor(Math.random() * 3)], z: 45 }); $spawn = Math.max(0.3, 1.1 - $speed * 0.03); }\n\
+    if (obs.some(o => Math.abs(o.z) < 0.9 && Math.abs(o.x - $x) < 0.5)) { $running = false; $crashed = true; $best = Math.max($best, $score); }\n\
+    $obs = obs; $score = Math.floor($travel);\n\
+  }\n\
+}\n\
+@shader road = \"\"\"\n\
+float carX() { return carx() * 1.6; }\n\
+float map(vec3 p) {\n\
+    float d = p.y;\n\
+    d = min(d, slRoundBox(p - vec3(carX(), 0.3, 0.0), vec3(0.4, 0.2, 0.7), 0.1));\n\
+    for (int i = 0; i < 12; i++) {\n\
+        if (i >= obs_x_len()) break;\n\
+        d = min(d, slRoundBox(p - vec3(obs_x(i) * 1.6, 0.4, obs_z(i)), vec3(0.45, 0.4, 0.45), 0.05));\n\
+    }\n\
+    return d;\n\
+}\n\
+vec3 normalAt(vec3 p) {\n\
+    vec2 e = vec2(0.002, 0.0);\n\
+    return normalize(vec3(map(p + e.xyy) - map(p - e.xyy), map(p + e.yxy) - map(p - e.yxy), map(p + e.yyx) - map(p - e.yyx)));\n\
+}\n\
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
+    vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;\n\
+    vec3 ro = vec3(0.0, 2.4, -6.0);\n\
+    vec3 fw = normalize(vec3(0.0, 0.4, 6.0) - ro);\n\
+    vec3 rt = normalize(cross(vec3(0.0, 1.0, 0.0), fw));\n\
+    vec3 up = cross(fw, rt);\n\
+    vec3 rd = normalize(fw * 1.5 + uv.x * rt + uv.y * up);\n\
+    vec3 col = mix(vec3(0.55, 0.7, 0.9), vec3(0.15, 0.25, 0.5), uv.y + 0.5);\n\
+    float t = 0.0;\n\
+    for (int i = 0; i < 128; i++) {\n\
+        vec3 p = ro + rd * t;\n\
+        float d = map(p);\n\
+        if (d < 0.002) {\n\
+            vec3 n = normalAt(p);\n\
+            float diff = max(dot(n, normalize(vec3(-0.4, 0.9, -0.3))), 0.0);\n\
+            vec3 base = vec3(0.25);\n\
+            if (p.y < 0.01) {\n\
+                base = abs(p.x) > 2.5 ? vec3(0.15, 0.45, 0.15) : vec3(0.22);\n\
+                if (abs(abs(p.x) - 0.8) < 0.05 && mod(p.z + travel(), 3.0) < 1.5) base = vec3(0.9);\n\
+            } else if (abs(p.z) < 1.0 && abs(p.x - carX()) < 0.6) {\n\
+                base = crashed() > 0.5 ? vec3(0.9, 0.5, 0.1) : vec3(0.85, 0.1, 0.1);\n\
+            } else {\n\
+                base = vec3(0.9, 0.75, 0.2);\n\
+            }\n\
+            col = base * (0.3 + 0.7 * diff);\n\
+            col = mix(col, vec3(0.55, 0.7, 0.9), clamp(t / 60.0, 0.0, 1.0));\n\
+            break;\n\
+        }\n\
+        t += d;\n\
+        if (t > 60.0) break;\n\
+    }\n\
+    fragColor = vec4(col, 1.0);\n\
+}\n\
+\"\"\"\n\
+root = Stack(children: [hud, stats, Shader(name: \"road\", inputs: {carx: $x, travel: $travel, crashed: $crashed}, series: {obs_x: $obs_x, obs_z: $obs_z}, height: 520)], gap: 12)\n\
+hud = Stack(children: [Button(\"Start\", @start, \"primary\"), Text($status)], dir: \"row\", gap: 12)\n\
+stats = Grid(cols: 2, children: [Stat(label: \"Score\", value: $score), Stat(label: \"Best\", value: $best)], gap: 12)\n\
 \n\
 ## Native GPU Catalog\n",
     );

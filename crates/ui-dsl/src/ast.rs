@@ -346,6 +346,8 @@ pub struct WorkspaceMeta {
     pub description: Option<String>,
     pub accent: Option<String>,
     pub requested_capabilities: Vec<String>,
+    #[serde(default)]
+    pub goals: Vec<String>,
 }
 
 /// `@source name = { url: "https://...{$key}...", every: 300, pick: "data.items", headers: {...} }`.
@@ -442,6 +444,9 @@ pub struct UiTreeArena {
     /// `@shader name = """ ... """` GLSL sources, drawn by `Shader(name: ...)` widgets.
     #[serde(default)]
     pub shaders: BTreeMap<String, ShaderDef>,
+    /// the model replied `@done`: it found nothing left to change
+    #[serde(skip)]
+    pub done_said: bool,
     pub meta: WorkspaceMeta,
     pub diagnostics: Vec<ParseDiagnostic>,
     pub committed_lines: usize,
@@ -473,6 +478,7 @@ impl UiTreeArena {
             sources: BTreeMap::new(),
             inputs: BTreeMap::new(),
             shaders: BTreeMap::new(),
+            done_said: false,
             meta: WorkspaceMeta::default(),
             diagnostics: Vec::new(),
             committed_lines: 0,

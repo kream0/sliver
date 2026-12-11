@@ -123,6 +123,7 @@ impl AiBridge {
         host.chrome.active_provider = format!("{} ({})", route.provider.name(), route.model_id);
         host.chrome.active_model_tier = route.tier.label().to_string();
         host.chrome.stream_active = true;
+        host.parser.arena.done_said = false;
 
         PreparedStream {
             route,

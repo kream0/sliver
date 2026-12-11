@@ -134,6 +134,7 @@ pub struct DesktopKioskWindowApp {
     occluded: bool,
     /// frames, worst and total time since the last log line
     shader_frame_stats: (u32, Duration, Duration, Instant),
+    probe_after_first_frame: bool,
     /// Per source: the read plan last printed, and whether its last read succeeded.
     source_log: BTreeMap<String, (String, bool)>,
     /// Next run of each `@every` timer, by action name.
@@ -150,6 +151,12 @@ pub struct DesktopKioskWindowApp {
     stream_route: String,
     /// Problems sent in the repair round now streaming; `None` for a request from the user.
     repairing: Option<usize>,
+    /// rounds of the request on screen; `None` once it finished
+    build: Option<crate::build::BuildLoop>,
+    /// the next stream goes to the deep tier
+    stream_deep: bool,
+    /// keys held down, given to the workspace as `$keys`
+    held_keys: BTreeSet<String>,
     /// Sources the model already fixed in this window.
     source_fixes: std::collections::BTreeSet<String>,
     /// The repair round on loaded data already ran in this window.
@@ -216,6 +223,7 @@ impl DesktopKioskWindowApp {
             last_frame_at: Instant::now(),
             occluded: false,
             shader_frame_stats: (0, Duration::ZERO, Duration::ZERO, Instant::now()),
+            probe_after_first_frame: true,
             source_log: BTreeMap::new(),
             timer_due: BTreeMap::new(),
             timer_failed: BTreeSet::new(),
@@ -227,6 +235,9 @@ impl DesktopKioskWindowApp {
             stream_started: None,
             stream_route: String::new(),
             repairing: None,
+            build: None,
+            stream_deep: false,
+            held_keys: BTreeSet::new(),
             source_fixes: Default::default(),
             data_repair_done: false,
             bar_prompt_pending: false,
@@ -1338,6 +1349,13 @@ impl DesktopKioskWindowApp {
                 self.scroll_page(dy);
             }
             Key::Named(NamedKey::Escape) => {
+                if self.runtime.host.chrome.stream_active {
+                    if let Some(b) = self.build.as_mut().filter(|b| b.round < b.cap) {
+                        b.stop();
+                        eprintln!("SLIVER build: Esc, no round after this one");
+                        self.set_status("Stopping after this round".to_string());
+                    }
+                }
                 if let Some(request_id) = self
                     .runtime
                     .host
@@ -1391,6 +1409,33 @@ impl DesktopKioskWindowApp {
         }
     }
 
+    /// Keys the workspace reads through `$keys`: held while down, cleared on focus loss.
+    fn track_game_key(&mut self, event: &KeyEvent) {
+        let pressed = event.state == ElementState::Pressed;
+        let command = self.modifiers.super_key() || self.modifiers.control_key();
+        if pressed && (self.text_focused() || command || event.repeat) {
+            return;
+        }
+        if self.held_keys.is_empty() && !self.runtime.host.arena().statements.iter().any(|s| s.contains("$keys")) {
+            return;
+        }
+        let Some(name) = game_key_name(&event.logical_key) else {
+            return;
+        };
+        let changed = if pressed { self.held_keys.insert(name) } else { self.held_keys.remove(&name) };
+        if changed {
+            self.push_keys();
+        }
+    }
+
+    fn push_keys(&mut self) {
+        let held: serde_json::Map<String, Value> = self.held_keys.iter().map(|k| (k.clone(), Value::Bool(true))).collect();
+        let mut m = serde_json::Map::new();
+        m.insert("keys".to_string(), Value::Object(held));
+        self.runtime.set_host_values(m);
+        self.request_redraw();
+    }
+
     fn text_focused(&self) -> bool {
         let chrome = &self.runtime.host.chrome;
         chrome.command_focused || chrome.focused_pointer.is_some() || chrome.setup.focused.is_some()
@@ -1427,6 +1472,7 @@ impl DesktopKioskWindowApp {
             started: Instant::now(),
             repairs: 0,
         });
+        self.build = Some(crate::build::BuildLoop::new(&prompt));
         self.start_stream(prompt, evolve);
     }
 
@@ -1454,7 +1500,7 @@ impl DesktopKioskWindowApp {
         let job = self
             .runtime
             .ai
-            .prepare_stream(&mut self.runtime.host, &prompt, false);
+            .prepare_stream(&mut self.runtime.host, &prompt, std::mem::take(&mut self.stream_deep));
         self.stream_route = format!("{} :: {}", job.route.provider.name(), job.route.model_id);
         self.stream_started = Some(Instant::now());
         match self.repairing {
@@ -1518,34 +1564,22 @@ impl DesktopKioskWindowApp {
             .stream_started
             .take()
             .map_or(0.0, |t| t.elapsed().as_secs_f64());
-        let problems = if result.is_ok() && lines > 0 && self.repairing.is_none() {
-            self.all_problems()
-        } else {
-            Vec::new()
-        };
-        match result {
-            Ok(()) if !problems.is_empty() => {
-                // One repair round: the model gets the problems the host found, never state values.
-                for p in &problems {
-                    println!("SLIVER desktop: problem: {p}");
-                }
-                self.repairing = Some(problems.len());
+        let done_said = std::mem::take(&mut self.runtime.host.parser.arena.done_said);
+        if result.is_ok() && (lines > 0 || self.repairing.is_some() || done_said) {
+            if let Some(prompt) = self.next_build_round(done_said) {
                 if let Some(turn) = &mut self.turn {
                     turn.repairs += 1;
                 }
-                self.set_status(format!("Fixing {} problem(s) found in the generated interface…", problems.len()));
-                self.start_stream(crate::repair_prompt(&problems), true);
+                let (round, cap) = self.build.as_ref().map_or((1, 1), |b| (b.round, b.cap));
+                self.set_status(format!("Round {round} of {cap}: improving with what the host saw (Esc stops after it)…"));
+                self.start_stream(prompt, true);
                 return;
             }
-            Ok(()) if lines > 0 || self.repairing.is_some() => {
+        }
+        match result {
+            Ok(()) if lines > 0 || self.repairing.is_some() || done_said => {
                 println!("SLIVER desktop: {lines} lines in {secs:.1} s with {}", self.stream_route);
-                if let Some(sent) = self.repairing.take() {
-                    let left = self.all_problems();
-                    for p in &left {
-                        println!("SLIVER desktop: problem left: {p}");
-                    }
-                    println!("SLIVER desktop: repair round: {sent} sent, {} left", left.len());
-                }
+                self.repairing = None;
                 // Every generation is kept: the file holds the latest version of the workspace.
                 let saved = match self.runtime.save_workspace() {
                     Ok(path) => {
@@ -1580,6 +1614,7 @@ impl DesktopKioskWindowApp {
                 eprintln!("SLIVER desktop: AI stream failed: {e}");
                 self.set_alert(format!("AI error: {e}"), 2);
                 let was_repair = self.repairing.take().is_some();
+                self.build = None;
                 if was_repair && self.turn.is_some() {
                     // The prompt's own answer arrived; only its repair failed: keep the answer.
                     self.record_turn_end();
@@ -1597,6 +1632,38 @@ impl DesktopKioskWindowApp {
             w.set_title(&self.runtime.host.chrome.workspace_title);
         }
         self.request_redraw();
+    }
+
+    /// Plays the version on screen and decides on the next round. `None`: the request is finished.
+    fn next_build_round(&mut self, done_said: bool) -> Option<String> {
+        let mut lp = self.build.take()?;
+        let (vw, vh) = self.logical_viewport();
+        let pixels = match self.renderer.as_mut() {
+            Some(r) => self.runtime.shader_probe(r, vw.max(1.0) as u32, vh.max(1.0) as u32),
+            None => Some(Vec::new()),
+        };
+        let report = crate::build::report(&self.runtime, pixels);
+        for p in report.play.failures.iter().chain(&report.problems) {
+            println!("SLIVER desktop: problem: {p}");
+        }
+        let source = self.runtime.host.arena().canonical_source();
+        let goals = self.runtime.host.arena().meta.goals.clone();
+        match lp.after(&source, &goals, &report, done_said) {
+            crate::build::Step::Round(prompt) => {
+                self.repairing = Some(report.score());
+                self.stream_deep = !goals.is_empty() || !report.play.failures.is_empty();
+                self.build = Some(lp);
+                Some(prompt)
+            }
+            crate::build::Step::Finish { revert } => {
+                if let Some(src) = revert {
+                    eprintln!("SLIVER build: an earlier round scored better, it comes back");
+                    self.runtime.host.state = sliver_host_core::ReactiveStateStore::new();
+                    self.runtime.load_openui_document(&src);
+                }
+                None
+            }
+        }
     }
 
     // --------------------------------------------------------------- history
@@ -1622,6 +1689,7 @@ impl DesktopKioskWindowApp {
     /// half-applied answer never stays. `applied`: lines of the failed answer reached the screen.
     fn turn_failed(&mut self, applied: bool) {
         self.repairing = None;
+        self.build = None;
         let (before, cleared) = match self.turn.take() {
             // A new workspace cleared the screen before its stream.
             Some(t) => (t.before, t.mode == TurnMode::New),
@@ -2137,8 +2205,15 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 ElementState::Pressed => self.on_left_press(),
                 ElementState::Released => self.on_left_release(),
             },
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.on_key(&event, event_loop);
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.track_game_key(&event);
+                if event.state == ElementState::Pressed {
+                    self.on_key(&event, event_loop);
+                }
+            }
+            WindowEvent::Focused(false) if !self.held_keys.is_empty() => {
+                self.held_keys.clear();
+                self.push_keys();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 // Moved to a display with another density: `Resized` follows, then a redraw.
@@ -2199,6 +2274,11 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                     }
                 }
                 self.after_frame(frame_start.elapsed());
+                if std::mem::take(&mut self.probe_after_first_frame) && !self.runtime.host.chrome.stream_active {
+                    for p in self.all_problems() {
+                        println!("SLIVER desktop: problem in the opened workspace: {p}");
+                    }
+                }
             }
             _ => {}
         }
@@ -2214,5 +2294,26 @@ mod tests {
         assert_eq!(file_slug("Pulse — Suivi des tâches d'équipe"), "pulse-suivi-des-t-ches-d-quipe");
         assert_eq!(file_slug("  "), "workspace");
         assert_eq!(file_slug("SLIVER // Quant Desk"), "sliver-quant-desk");
+    }
+}
+
+fn game_key_name(key: &Key) -> Option<String> {
+    match key {
+        Key::Named(n) => Some(
+            match n {
+                NamedKey::ArrowLeft => "ArrowLeft",
+                NamedKey::ArrowRight => "ArrowRight",
+                NamedKey::ArrowUp => "ArrowUp",
+                NamedKey::ArrowDown => "ArrowDown",
+                NamedKey::Space => "Space",
+                NamedKey::Enter => "Enter",
+                NamedKey::Shift => "Shift",
+                _ => return None,
+            }
+            .to_string(),
+        ),
+        Key::Character(c) if c.as_str() == " " => Some("Space".to_string()),
+        Key::Character(c) if c.chars().count() == 1 => Some(c.to_lowercase()),
+        _ => None,
     }
 }

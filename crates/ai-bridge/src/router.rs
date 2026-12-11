@@ -110,6 +110,12 @@ impl TwoTierModelRouter {
             "sql",
             "correlate",
             "security",
+            "game",
+            "jeu",
+            "simulat",
+            "physics",
+            "playable",
+            "editor",
         ];
         const FAST_SIGNALS: &[&str] = &[
             "filter", "sort", "color", "rename", "slider", "toggle", "hide", "show", "tweak",

@@ -377,6 +377,10 @@ fn split_declaration_list(expr: &str) -> Option<Vec<(String, String)>> {
 /// Parses and commits a single statement line into `UiTreeArena` with full self-healing.
 pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> LinePatch {
     arena.committed_lines = arena.committed_lines.max(line_no);
+    if line.trim() == "@done" {
+        arena.done_said = true;
+        return LinePatch::NoOp { line: line_no };
+    }
     if !line.trim().is_empty() {
         arena.statements.push(line.trim().to_string());
     }
@@ -509,6 +513,9 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
                     }
                     if let Some(a) = map.get("accent").and_then(PropValue::as_str) {
                         arena.meta.accent = Some(a.to_string());
+                    }
+                    if let Some(PropValue::List(goals)) = map.get("goals") {
+                        arena.meta.goals = goals.iter().filter_map(|g| g.as_str().map(str::to_string)).take(10).collect();
                     }
                     if let Some(PropValue::List(caps)) = map.get("capabilities") {
                         arena.meta.requested_capabilities = caps

@@ -63,6 +63,30 @@ async fn main() -> Result<()> {
             parser.parse_document(&std::fs::read_to_string(path)?);
             print!("{}", parser.arena.canonical_source());
         }
+        "play" => {
+            let Some(path) = args.get(2) else {
+                anyhow::bail!("usage: sliver play <file.openui> [--out shot.png]");
+            };
+            let source = std::fs::read_to_string(path)?;
+            let (report, mut rt) = sliver_os_shell::playtest::playtest(&source)?;
+            for f in &report.facts {
+                println!("fact: {f}");
+            }
+            for f in &report.failures {
+                println!("failure: {f}");
+            }
+            for p in rt.workspace_problems() {
+                println!("problem: {p}");
+            }
+            if let Some(out) = parse_flag_str(&args, "--out") {
+                rt.host.chrome.shader_time = 3.0;
+                let mut gpu_host = HeadlessGpuSurfaceHost::new(1440, 900, DeploymentMode::HeadlessGpuAppliance)?;
+                for p in rt.shader_probe_problems(&mut gpu_host.renderer, 1440, 900) {
+                    println!("pixels: {p}");
+                }
+                gpu_host.export_png(&mut rt.host, std::path::Path::new(&out))?;
+            }
+        }
         "check" => {
             let Some(path) = args.get(2) else {
                 anyhow::bail!("usage: sliver check <file.openui> [--live --fill key=value --out shot.png]");
@@ -264,6 +288,45 @@ async fn run_comprehensive_benchmarks(boot_t0: Instant) -> Result<()> {
     Ok(())
 }
 
+fn probe_pixels(rt: &mut SliverRuntime, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> Option<Vec<String>> {
+    if !rt.has_shader() {
+        return Some(Vec::new());
+    }
+    if gpu.is_none() {
+        *gpu = HeadlessGpuSurfaceHost::new(1440, 900, DeploymentMode::HeadlessGpuAppliance).ok();
+    }
+    let g = gpu.as_mut()?;
+    rt.shader_probe(&mut g.renderer, 1440, 900)
+}
+
+/// Rounds after a prompt's answer, as in the window. Returns the rounds sent.
+async fn build_rounds(rt: &mut SliverRuntime, prompt: &str, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> u32 {
+    use sliver_os_shell::build::{BuildLoop, Step, report};
+    let mut lp = BuildLoop::new(prompt);
+    loop {
+        let done_said = std::mem::take(&mut rt.host.parser.arena.done_said);
+        let pixels = probe_pixels(rt, gpu);
+        let rep = report(rt, pixels);
+        let source = rt.host.arena().canonical_source();
+        let goals = rt.host.arena().meta.goals.clone();
+        match lp.after(&source, &goals, &rep, done_said) {
+            Step::Round(p) => {
+                let deep = !goals.is_empty() || !rep.play.failures.is_empty();
+                if rt.stream_intent(&p, deep).await.is_err() {
+                    return lp.round;
+                }
+            }
+            Step::Finish { revert } => {
+                if let Some(src) = revert {
+                    rt.host.state = sliver_host_core::ReactiveStateStore::new();
+                    rt.load_openui_document(&src);
+                }
+                return lp.round;
+            }
+        }
+    }
+}
+
 fn problems_with_pixels(rt: &mut SliverRuntime, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> Vec<String> {
     let mut problems = rt.workspace_problems();
     if rt.has_shader() {
@@ -382,34 +445,20 @@ async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
         rt.host.arena().actions.len()
     );
     println!("SQLite Snapshot : persisted `last-streamed-app` in {save_us} us");
-    // One repair round: the model gets the problems the host found (names and errors, no values).
+    // Rounds: the model gets what the host found and saw (names and errors, no values).
     let mut gpu: Option<HeadlessGpuSurfaceHost> = None;
-    let problems = problems_with_pixels(&mut rt, &mut gpu);
-    if patches > 0 && !problems.is_empty() {
-        println!("Problems found  : {}", problems.len());
-        for p in &problems {
+    if patches > 0 {
+        let t1 = Instant::now();
+        let rounds = build_rounds(&mut rt, prompt, &mut gpu).await;
+        let left = problems_with_pixels(&mut rt, &mut gpu);
+        println!(
+            "Build rounds    : {rounds} in {:.0} ms, {} problem(s) left",
+            t1.elapsed().as_secs_f64() * 1000.0,
+            left.len()
+        );
+        for p in &left {
             println!("  - {p}");
         }
-        let t1 = Instant::now();
-        match rt
-            .stream_intent(&sliver_os_shell::repair_prompt(&problems), false)
-            .await
-        {
-            Ok((_, n)) => {
-                let left = problems_with_pixels(&mut rt, &mut gpu);
-                println!(
-                    "Repair round    : {n} AST patches in {:.0} ms, {} problem(s) left",
-                    t1.elapsed().as_secs_f64() * 1000.0,
-                    left.len()
-                );
-                for p in &left {
-                    println!("  - {p}");
-                }
-            }
-            Err(e) => println!("Repair round    : failed: {e:#}"),
-        }
-    } else {
-        println!("Problems found  : 0");
     }
     if patches > 0 {
         let path = rt.save_workspace()?;
@@ -452,11 +501,8 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
             Ok((route, count)) => (route.model_id.clone(), *count, None),
             Err(e) => (String::new(), 0, Some(format!("{e:#}"))),
         };
-        let mut repaired = false;
-        let problems = problems_with_pixels(&mut rt, &mut gpu);
-        if error.is_none() && !problems.is_empty() {
-            repaired = rt.stream_intent(&sliver_os_shell::repair_prompt(&problems), false).await.is_ok();
-        }
+        let rounds = if error.is_none() { build_rounds(&mut rt, prompt, &mut gpu).await } else { 0 };
+        let repaired = rounds > 0;
         let state = rt.host.arena().canonical_source();
         if let Some(d) = &out_dir {
             std::fs::write(d.join(format!("v{}.openui", n + 1)), &state)?;
@@ -466,7 +512,7 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
             let (mode, parent) = if n == 0 { (TurnMode::New, None) } else { (TurnMode::Edit, history.current().map(|v| v.n)) };
             let title = rt.host.chrome.workspace_title.clone();
             let secs = t0.elapsed().as_secs_f64();
-            history.push(mode, prompt, parent, state.clone(), &title, &model, secs, u32::from(repaired));
+            history.push(mode, prompt, parent, state.clone(), &title, &model, secs, rounds);
         }
         turns.push(serde_json::json!({
             "prompt": prompt,
@@ -475,6 +521,7 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
             "error": error,
             "ms": t0.elapsed().as_millis() as u64,
             "repaired": repaired,
+            "rounds": rounds,
             "title": rt.host.arena().meta.title,
             "statements": state.lines().filter(|l| !l.trim().is_empty()).count(),
             "problems": problems_with_pixels(&mut rt, &mut gpu),

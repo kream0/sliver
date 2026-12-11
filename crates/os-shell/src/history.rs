@@ -216,8 +216,8 @@ impl History {
                 }
                 match v.repairs {
                     0 => {}
-                    1 => detail.push("1 auto repair".to_string()),
-                    r => detail.push(format!("{r} auto repairs")),
+                    1 => detail.push("1 auto round".to_string()),
+                    r => detail.push(format!("{r} auto rounds")),
                 }
                 HistoryCard {
                     version: v.n,
@@ -292,6 +292,6 @@ mod tests {
         h.amend_current(CUBE.into(), "Cube");
         assert_eq!(h.versions.len(), 1);
         assert_eq!(h.versions[0].repairs, 1);
-        assert_eq!(h.cards()[0].detail, "m · 1.0 s · 1 auto repair");
+        assert_eq!(h.cards()[0].detail, "m · 1.0 s · 1 auto round");
     }
 }

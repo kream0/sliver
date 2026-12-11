@@ -131,7 +131,7 @@ sliver gui ~/.sliver/history/<session>.json # reopen a session with its versions
 | `Enter` | Change the workspace on screen with the prompt in the bar |
 | `Cmd+Enter` | Start a new workspace from the prompt |
 | `Cmd+K` | Focus the command bar |
-| `Esc` | Leave the field |
+| `Esc` | Leave the field; during build rounds, no new round after the one running |
 | `Cmd+Y` | Show or hide the history column |
 | `Cmd+[` / `Cmd+]` (or `Cmd+Option+←` / `→`) | Show the previous or next version |
 | Wheel, `Page Up` / `Page Down`, `Home` / `End` | Scroll a workspace taller than the window. A canvas that zooms with the wheel takes it after a click inside it, until the pointer leaves it; a pinch always goes to the canvas |
@@ -142,6 +142,8 @@ Text fields (the command bar, the setup panel and the workspace inputs) edit lik
 
 **Providers and fallback:** each request goes to the first configured provider. When it fails before its first line (HTTP error, rate limit, empty answer, 60 s without data), the next configured provider gets the same request, and a toast says so. When every provider fails, a red toast shows each error, and the prompt stays in the bar: `Enter` sends it again.
 
+**Game keys:** when the workspace reads `$keys`, the keys held down outside a text field go to it: `$keys.ArrowLeft`, `$keys.ArrowRight`, `$keys.ArrowUp`, `$keys.ArrowDown`, `$keys.Space`, `$keys.Enter`, `$keys.Shift` and the letters in lower case (`$keys.w`). A key is `true` while it is held. Keys pressed with `Cmd` stay shortcuts. The window clears `$keys` when it loses the focus.
+
 A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, or `New workspace` while `Cmd` is held.
 
 ### Prompts, versions and history
@@ -151,6 +153,18 @@ A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, 
 - **Navigation:** a click on a card shows that version. `Restore` adds a copy of an older version as the newest one. Nothing is deleted. A prompt sent from an older version uses that version as its base.
 - **Re-run / Edit:** `Re-run` sends the prompt of a card again from the same base. `Edit` puts the prompt in the bar first.
 - **Repairs:** after a generation, the host checks the workspace (parse errors, failing scripts, missing widgets) and sends one repair round to the model. The repair belongs to the same version.
+- **Build rounds for complex requests:** for a game, a simulation, an editor or a request with several features, the model writes `goals` in `@meta` (3 to 6 checks a user can see). After each answer, the host plays a copy of the workspace (see the playtest below) and sends the model a round: the goals, what it saw, and the problems to fix first. The model fixes them, improves the weakest goal, or answers `@done`.
+  - The rounds stop when the model says `@done` with nothing left to fix, when a round changes nothing, after 4 rounds, or after `Esc`.
+  - When the last round scored worse than an earlier one, the earlier one comes back.
+  - A game without `goals` whose playtest fails gets the rounds too, with the prompt as its only goal.
+  - Rounds go to the deep tier. The status shows `Round k of 4`, and the history card counts the automatic rounds.
+  - A request without `goals` and without problems still costs one call.
+- **Playtest:** the host loads a copy of the workspace with a simulated clock (`Date.now()` and a seeded `Math.random`). It runs the `@every` timers, clicks each button, then holds each key the code reads, from the same state with and without the key. It reports the state key names that changed, never their values, and these failures:
+  - nothing moves over time, but the workspace reads `$keys` or has a `Start` button;
+  - holding the keys changes no state;
+  - a timer or an action fails during play.
+
+  It also reports a button that calls an action with parameters (a button passes no argument).
 
 ### Data sources
 
@@ -235,6 +249,7 @@ OpenRouter: `meta/muse-ember-1.1:free` costs nothing, but OpenRouter limits free
 sliver check workspace.openui                 # JSON report: content and problems
 sliver check workspace.openui --live --fill-default Paris --out shot.png   # after a real read of the sources
 sliver fold workspace.openui                  # the workspace with one statement per name
+sliver play workspace.openui --out shot.png   # playtest report, then the pixel checks and a PNG after the play
 sliver chain --out DIR "3d sphere" "3d cube" "add a cube on top of it"     # multi-turn session: vN.openui + history.json
 sliver render --history DIR/history.json --out shot.png                     # a session with its history column
 
@@ -242,7 +257,7 @@ python3 -I scripts/eval-prompts.py --bin ~/.cargo/bin/sliver --out DIR   # 9 sin
 python3 -I scripts/eval-chains.py --bin ~/.cargo/bin/sliver --out DIR --runs 5   # multi-turn edit chains
 ```
 
-The evaluations call the AI provider for real and use credit: `eval-chains.py` with 5 runs sends about 70 requests (4 scenarios), `eval-prompts.py` about 15. Their checks read the workspace text and the pixel checks above; they do not judge how a visual looks, so look at the rendered PNGs too.
+The evaluations call the AI provider for real and use credit: `eval-chains.py` with 5 runs sends about 70 requests (4 scenarios), `eval-prompts.py` about 15. A request with `goals` can take up to 5 calls (the answer and 4 rounds). Their checks read the workspace text and the pixel checks above; they do not judge how a visual looks, so look at the rendered PNGs too.
 
 `reports/` holds the research on context management behind the version and history design.
 
