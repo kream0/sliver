@@ -4,6 +4,7 @@ pub mod field;
 pub mod gpu;
 pub mod layout;
 mod polyfill;
+pub mod shader;
 pub mod scene;
 pub mod text;
 
@@ -154,6 +155,27 @@ impl SliverFrameRenderer {
     }
 
     /// Renders a high-resolution PNG screenshot directly on the Vulkan/DX12/Metal GPU.
+    /// `@shader` names whose box comes out as one flat color at this frame.
+    pub fn flat_shaders(&mut self, host: &mut HostCore, width: u32, height: u32) -> Result<Vec<String>> {
+        self.atlas.set_raster_scale(1.0);
+        let guest_w = width - history_width(&host.chrome.history, width as f32) as u32;
+        self.layout.scroll_y = host.chrome.scroll_y;
+        self.layout.resolve_layout(host.arena(), &host.state, guest_w, height);
+        compile_frame_scene(host, &self.layout, &mut self.atlas, width, height, &mut self.scene);
+        if self.scene.shaders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rgba = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
+        Ok(self
+            .scene
+            .shaders
+            .iter()
+            .filter(|d| self.gpu.shader_failure(d.key).is_none())
+            .filter(|d| crate::shader::is_flat(&rgba, width, height, d.rect, TRUSTED_CHROME_HEIGHT))
+            .map(|d| d.name.clone())
+            .collect())
+    }
+
     pub fn render_png_snapshot(
         &mut self,
         host: &mut HostCore,

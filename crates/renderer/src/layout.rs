@@ -476,6 +476,7 @@ impl DirtyLayoutEngine {
                     && ["drag", "click", "wheel"]
                         .iter()
                         .any(|e| crate::canvas::canvas_handler(node, e).is_some()))
+                || node.kind == WidgetKind::Shader
             {
                 let bound_pointer = node.binding().map(str::to_string);
                 let action_name = node
@@ -550,6 +551,7 @@ fn has_growable_content(arena: &UiTreeArena, node: &UiNode, depth: usize) -> boo
                 | WidgetKind::Tree
                 | WidgetKind::Chart
                 | WidgetKind::Canvas2D
+                | WidgetKind::Shader
                 | WidgetKind::Markdown
                 | WidgetKind::CodeView => true,
                 _ => has_growable_content(arena, n, depth + 1),
@@ -847,7 +849,7 @@ fn compute_widget_style(node: &UiNode, _state: &ReactiveStateStore) -> Style {
             style.min_size.height = length(220.0);
             style.flex_grow = 1.35;
         }
-        WidgetKind::Canvas2D | WidgetKind::MediaView => {
+        WidgetKind::Canvas2D | WidgetKind::MediaView | WidgetKind::Shader => {
             let h = node
                 .named_or_arg("height", 1)
                 .and_then(PropValue::as_f64)

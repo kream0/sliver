@@ -1,0 +1,384 @@
+//! `Shader` widgets: GLSL written by the model (Shadertoy's `mainImage`), wrapped in a prelude
+//! that declares the frame uniforms and the workspace inputs, checked with naga before the GPU
+//! sees it, and drawn in the widget's box.
+
+use crate::layout::LayoutBox;
+use crate::scene::{GpuInstance, emit_text};
+use crate::text::{FontFamily, GlyphAtlas};
+use bytemuck::{Pod, Zeroable};
+use serde_json::Value;
+use sliver_host_core::{ReactiveStateStore, TrustedHostChromeState};
+use sliver_ui_dsl::{PropValue, ShaderDef, UiNode};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+pub const MAX_VALUES: usize = 16;
+pub const MAX_SERIES: usize = 8;
+pub const MAX_SERIES_FLOATS: usize = 16_384;
+
+/// The uniform block of the prelude (std140): 192 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, Default)]
+pub struct ShaderUniform {
+    /// Box size and top-left corner, in pixels of the target.
+    pub resolution: [f32; 2],
+    pub origin: [f32; 2],
+    pub time: f32,
+    pub frame: f32,
+    /// 1 when the target encodes sRGB: the prelude undoes it, so colors look as on Shadertoy.
+    pub srgb: f32,
+    pub radius: f32,
+    /// x, y in pixels from the bottom left of the box, pressed (0 or 1).
+    pub mouse: [f32; 4],
+    /// Drag x, drag y (summed pixels), zoom (starts at 1).
+    pub view: [f32; 4],
+    pub values: [[f32; 4]; 4],
+    /// (offset, length) of each series in the data buffer, two per vec4.
+    pub series: [[u32; 4]; 4],
+}
+
+/// The names a shader reads: scalars (`cpu()`) and series (`cores(i)`, `cores_len()`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ShaderInterface {
+    pub values: Vec<String>,
+    pub series: Vec<String>,
+}
+
+const PRELUDE_HEAD: &str = r"#version 450
+layout(set = 0, binding = 0) uniform SliverFrame {
+    vec2 sliverResolution;
+    vec2 sliverOrigin;
+    float sliverTime;
+    float sliverFrameIndex;
+    float sliverSrgb;
+    float sliverRadius;
+    vec4 sliverMouse;
+    vec4 sliverView;
+    vec4 sliverValues[4];
+    uvec4 sliverSeries[4];
+};
+layout(set = 0, binding = 1) readonly buffer SliverData { float sliverData[]; };
+layout(location = 0) out vec4 sliverOut;
+#define iResolution vec3(sliverResolution, 1.0)
+#define iTime sliverTime
+#define iFrame sliverFrameIndex
+#define iMouse sliverMouse
+#define iDrag sliverView.xy
+#define iZoom sliverView.z
+";
+
+const PRELUDE_MAIN: &str = r"
+void main() {
+    vec2 fragCoord = vec2(gl_FragCoord.x - sliverOrigin.x, sliverOrigin.y + sliverResolution.y - gl_FragCoord.y);
+    vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
+    mainImage(color, fragCoord);
+    vec3 rgb = clamp(color.rgb, 0.0, 1.0);
+    if (sliverSrgb > 0.5) {
+        rgb = pow(rgb, vec3(2.2));
+    }
+    vec2 halfSize = sliverResolution * 0.5;
+    vec2 q = abs(fragCoord - halfSize) - halfSize + vec2(sliverRadius);
+    float corner = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - sliverRadius;
+    sliverOut = vec4(rgb, clamp(0.5 - corner, 0.0, 1.0));
+}
+";
+
+/// A name the prelude can declare: a GLSL identifier that is not a keyword or builtin we use.
+pub fn valid_name(name: &str) -> bool {
+    const RESERVED: [&str; 14] = [
+        "main", "mainImage", "iTime", "iResolution", "iMouse", "iFrame", "iDrag", "iZoom", "int", "float", "vec2", "vec3", "vec4", "mix",
+    ];
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with("gl_")
+        && !name.starts_with("sliver")
+        && !RESERVED.contains(&name)
+}
+
+fn prelude(iface: &ShaderInterface) -> String {
+    let mut p = PRELUDE_HEAD.to_string();
+    for (i, name) in iface.values.iter().enumerate().take(MAX_VALUES) {
+        p.push_str(&format!("float {name}() {{ return sliverValues[{}][{}]; }}\n", i / 4, i % 4));
+    }
+    for (i, name) in iface.series.iter().enumerate().take(MAX_SERIES) {
+        let (slot, lane) = (i / 2, (i % 2) * 2);
+        p.push_str(&format!(
+            "int {name}_len() {{ return int(sliverSeries[{slot}][{}]); }}\n\
+             float {name}(int i) {{ int n = {name}_len(); if (n <= 0) return 0.0; \
+             return sliverData[int(sliverSeries[{slot}][{lane}]) + clamp(i, 0, n - 1)]; }}\n",
+            lane + 1
+        ));
+    }
+    p
+}
+
+/// The full GLSL source and the number of prelude lines before the model's code.
+pub fn wrap(code: &str, iface: &ShaderInterface) -> (String, usize) {
+    let head = prelude(iface);
+    let lines = head.lines().count();
+    (format!("{head}{code}\n{PRELUDE_MAIN}"), lines)
+}
+
+pub type Compiled = Result<Arc<naga::Module>, String>;
+
+fn gpu_failures() -> &'static Mutex<HashMap<u64, String>> {
+    static FAILURES: std::sync::OnceLock<Mutex<HashMap<u64, String>>> = std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_gpu_failure(key: u64, error: &str) {
+    if let Ok(mut f) = gpu_failures().lock() {
+        f.insert(key, error.chars().take(300).collect());
+    }
+}
+
+pub fn gpu_failure(key: u64) -> Option<String> {
+    gpu_failures().lock().ok().and_then(|f| f.get(&key).cloned())
+}
+
+fn cache() -> &'static Mutex<HashMap<u64, Compiled>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<u64, Compiled>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn source_key(code: &str, iface: &ShaderInterface) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut h);
+    iface.hash(&mut h);
+    h.finish()
+}
+
+/// Parses and validates the shader once per source; errors name lines of the model's code.
+pub fn compile(code: &str, iface: &ShaderInterface) -> Compiled {
+    let key = source_key(code, iface);
+    if let Some(hit) = cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let result = compile_uncached(code, iface);
+    if let Ok(mut c) = cache().lock() {
+        if c.len() > 64 {
+            c.clear();
+        }
+        c.insert(key, result.clone());
+    }
+    result
+}
+
+fn compile_uncached(code: &str, iface: &ShaderInterface) -> Compiled {
+    if !code.contains("mainImage") {
+        return Err("the shader has no `void mainImage(out vec4 fragColor, in vec2 fragCoord)`".to_string());
+    }
+    let (src, offset) = wrap(code, iface);
+    let at = |span: naga::Span| -> String {
+        let loc = span.location(&src);
+        if loc.line_number as usize > offset {
+            format!("line {}: ", loc.line_number as usize - offset)
+        } else {
+            String::new()
+        }
+    };
+    let mut frontend = naga::front::glsl::Frontend::default();
+    let module = frontend
+        .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &src)
+        .map_err(|e| {
+            e.errors
+                .iter()
+                .take(3)
+                .map(|err| format!("{}{}", at(err.meta), err.kind))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&module)
+        .map_err(|e| {
+            let place = e.spans().next().map(|(span, _)| at(*span)).unwrap_or_default();
+            let mut text = format!("{place}{}", e.into_inner());
+            text.truncate(300);
+            text
+        })?;
+    Ok(Arc::new(module))
+}
+
+/// One shader to draw this frame, before guest instance `at`. Pixel fields are logical: the
+/// renderer scales them to the target.
+#[derive(Debug, Clone)]
+pub struct ShaderDraw {
+    pub name: String,
+    pub at: usize,
+    pub key: u64,
+    pub module: Arc<naga::Module>,
+    pub rect: LayoutBox,
+    pub uniform: ShaderUniform,
+    pub data: Vec<f32>,
+}
+
+pub fn shader_name(node: &UiNode, state: &ReactiveStateStore) -> String {
+    node.named_or_arg("name", 0).map(|p| state.resolve_text(p)).unwrap_or_default()
+}
+
+fn map_names(node: &UiNode, key: &str, max: usize) -> Vec<String> {
+    match node.named_props.get(key) {
+        Some(PropValue::Map(m)) => m.keys().filter(|k| valid_name(k)).take(max).cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The scalars (`inputs`) and series (`series`) a widget gives its shader, in a stable order.
+pub fn interface_of(node: &UiNode) -> ShaderInterface {
+    ShaderInterface { values: map_names(node, "inputs", MAX_VALUES), series: map_names(node, "series", MAX_SERIES) }
+}
+
+pub fn invalid_names(node: &UiNode) -> Vec<String> {
+    ["inputs", "series"]
+        .iter()
+        .filter_map(|key| match node.named_props.get(*key) {
+            Some(PropValue::Map(m)) => Some(m.keys().filter(|k| !valid_name(k)).cloned().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+fn number(v: &Value) -> f32 {
+    match v {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
+        Value::Bool(b) => f32::from(u8::from(*b)),
+        Value::String(s) => s.trim().trim_end_matches('%').parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+    .clamp(-1.0e30, 1.0e30)
+}
+
+fn input(node: &UiNode, state: &ReactiveStateStore, key: &str, name: &str) -> Value {
+    match node.named_props.get(key) {
+        Some(PropValue::Map(m)) => m.get(name).map(|p| state.resolve_prop(p)).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// Draws the frame of a `Shader` widget and returns the shader to draw in it, or writes in the
+/// box why there is none.
+pub fn emit_shader_widget(
+    node: &UiNode,
+    shaders: &BTreeMap<String, ShaderDef>,
+    chrome: &TrustedHostChromeState,
+    state: &ReactiveStateStore,
+    b: LayoutBox,
+    atlas: &mut GlyphAtlas,
+    out: &mut Vec<GpuInstance>,
+    colors: ([f32; 4], [f32; 4], [f32; 4], [f32; 4]),
+) -> Option<ShaderDraw> {
+    let (fill_top, fill_bottom, border, note) = colors;
+    out.push(GpuInstance::sdf_rect(b.x, b.y, b.width, b.height, 10.0, fill_top, fill_bottom, 1.0, border));
+    let name = shader_name(node, state);
+    let iface = interface_of(node);
+    let compiled = match shaders.get(&name) {
+        Some(def) => compile(&def.code, &iface).map(|m| (m, source_key(&def.code, &iface))),
+        None => Err(format!("no `@shader {name}`")),
+    };
+    let (module, key) = match compiled {
+        Ok(ok) => ok,
+        Err(e) => {
+            let text: String = format!("Shader: {e}").chars().take(160).collect();
+            emit_text(out, atlas, &text, b.x + 14.0, b.y + 12.0, 12.5, b.width - 28.0, FontFamily::Mono, note);
+            return None;
+        }
+    };
+
+    let mut uniform = ShaderUniform::default();
+    for (i, n) in iface.values.iter().enumerate() {
+        uniform.values[i / 4][i % 4] = number(&input(node, state, "inputs", n));
+    }
+    let mut data = Vec::new();
+    for (i, n) in iface.series.iter().enumerate() {
+        let values: Vec<f32> = match input(node, state, "series", n) {
+            Value::Array(items) => items.iter().map(number).collect(),
+            other if !other.is_null() => vec![number(&other)],
+            _ => Vec::new(),
+        };
+        let room = MAX_SERIES_FLOATS.saturating_sub(data.len());
+        let take = values.len().min(room).min(4096);
+        // Keep the newest values of a long series.
+        let start = values.len() - take;
+        let (slot, lane) = (i / 2, (i % 2) * 2);
+        uniform.series[slot][lane] = data.len() as u32;
+        uniform.series[slot][lane + 1] = take as u32;
+        data.extend_from_slice(&values[start..]);
+    }
+
+    let rect = LayoutBox { x: b.x + 1.0, y: b.y + 1.0, width: (b.width - 2.0).max(1.0), height: (b.height - 2.0).max(1.0) };
+    let pointer = chrome.shader_pointer.get(&name).copied().unwrap_or_default();
+    uniform.resolution = [rect.width, rect.height];
+    uniform.origin = [rect.x, rect.y];
+    uniform.time = chrome.shader_time;
+    uniform.frame = (chrome.shader_time * 60.0).floor();
+    uniform.radius = 9.0;
+    uniform.mouse = [pointer.x, pointer.y, f32::from(u8::from(pointer.pressed)), 0.0];
+    uniform.view = [pointer.drag_x, pointer.drag_y, pointer.zoom, 0.0];
+
+    let draw = ShaderDraw { name, at: out.len(), key, module, rect, uniform, data };
+    if let Some(PropValue::StatePointer(_)) | Some(PropValue::List(_)) = node.named_props.get("overlay") {
+        let commands = node.named_props.get("overlay").map(|p| state.resolve_prop(p)).unwrap_or(Value::Null);
+        let view = node.named_props.get("view").map(|p| state.resolve_prop(p));
+        crate::canvas::emit_overlay(&commands, rect, view.as_ref(), atlas, out);
+    }
+    Some(draw)
+}
+
+/// True when the pixels of `rect` (inset from its rounded corners) hold one color: the shader
+/// ignores its inputs, returns a constant or draws nothing visible.
+pub fn is_flat(rgba: &[u8], width: u32, height: u32, rect: LayoutBox, top: f32) -> bool {
+    let x0 = (rect.x + 12.0).max(0.0) as u32;
+    let y0 = (rect.y + 12.0).max(top) as u32;
+    let x1 = ((rect.x + rect.width - 12.0).max(0.0) as u32).min(width);
+    let y1 = ((rect.y + rect.height - 12.0).max(0.0) as u32).min(height);
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return false;
+    }
+    let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
+    for y in (y0..y1).step_by(3) {
+        for x in (x0..x1).step_by(3) {
+            let i = ((y * width + x) * 4) as usize;
+            for c in 0..3 {
+                lo[c] = lo[c].min(rgba[i + c]);
+                hi[c] = hi[c].max(rgba[i + c]);
+            }
+        }
+    }
+    (0..3).all(|c| hi[c].saturating_sub(lo[c]) < 6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iface() -> ShaderInterface {
+        ShaderInterface { values: vec!["cpu".into()], series: vec!["cores".into()] }
+    }
+
+    #[test]
+    fn a_shadertoy_image_compiles_with_its_inputs() {
+        let code = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
+            vec2 uv = fragCoord / iResolution.xy;\n\
+            float c = 0.0;\n\
+            for (int i = 0; i < cores_len(); i++) { c += cores(i); }\n\
+            fragColor = vec4(uv, cpu() / 100.0 + 0.1 * sin(iTime) + c * 0.0, 1.0);\n}";
+        assert!(compile(code, &iface()).is_ok(), "{:?}", compile(code, &iface()).err());
+    }
+
+    #[test]
+    fn the_catalog_example_compiles() {
+        let prompt = sliver_ui_dsl::frozen_system_prompt_prefix();
+        let start = prompt.find("@shader scene = \"\"\"\n").expect("example shader") + "@shader scene = \"\"\"\n".len();
+        let code = &prompt[start..start + prompt[start..].find("\"\"\"").unwrap()];
+        assert!(compile(code, &ShaderInterface::default()).is_ok(), "{:?}", compile(code, &ShaderInterface::default()).err());
+    }
+
+    #[test]
+    fn an_error_names_the_line_of_the_models_code() {
+        let code = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n    fragColor = vec4(undefined_thing, 1.0);\n}";
+        let err = compile(code, &iface()).unwrap_err();
+        assert!(err.starts_with("line 2:"), "{err}");
+    }
+}

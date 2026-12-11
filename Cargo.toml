@@ -47,7 +47,7 @@ rquickjs = { version = "0.15.0", default-features = false, features = ["std", "a
 wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "wat", "anyhow", "component-model"] }
 
 # Native GPU, Flexbox/Grid Layout, Typography & Accessibility
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "dx12", "metal", "wgsl", "drm"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "dx12", "metal", "wgsl", "drm", "naga-ir"] }
 pollster = "0.4"
 bytemuck = { version = "1.18", features = ["derive"] }
 taffy = { version = "0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }

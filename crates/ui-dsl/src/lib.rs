@@ -7,7 +7,7 @@ pub mod parser;
 
 pub use ast::{
     ActionDef, ActionId, ActionTarget, ComputeDef, ComputeId, DiagnosticSeverity, DirtyFlags,
-    InputDef, NodeId, ParseDiagnostic, PropValue, SourceDef, UiNode, UiTreeArena, WidgetKind,
+    InputDef, NodeId, ParseDiagnostic, PropValue, ShaderDef, SourceDef, UiNode, UiTreeArena, WidgetKind,
     WorkspaceMeta, normalize_pointer_root,
 };
 pub use catalog::{

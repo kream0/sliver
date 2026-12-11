@@ -103,6 +103,23 @@ impl TextCursor {
     }
 }
 
+/// Mouse, drag and zoom of one `Shader` widget, in logical pixels from its bottom left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShaderPointer {
+    pub x: f32,
+    pub y: f32,
+    pub pressed: bool,
+    pub drag_x: f32,
+    pub drag_y: f32,
+    pub zoom: f32,
+}
+
+impl Default for ShaderPointer {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, pressed: false, drag_x: 0.0, drag_y: 0.0, zoom: 1.0 }
+    }
+}
+
 /// Privileged host-owned chrome state rendered in a hardware-scissor-isolated GPU pass.
 /// Generated OpenUI layouts are scissor-clipped below `TRUSTED_CHROME_BAR_HEIGHT` and cannot draw over modals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +153,12 @@ pub struct TrustedHostChromeState {
     /// How far the workspace is scrolled down, in pixels; the renderer keeps it within the page.
     #[serde(skip)]
     pub scroll_y: f32,
+    /// Seconds given to `Shader` widgets as `iTime`.
+    #[serde(skip)]
+    pub shader_time: f32,
+    /// Pointer state of each `Shader` widget, by its `@shader` name.
+    #[serde(skip)]
+    pub shader_pointer: std::collections::BTreeMap<String, ShaderPointer>,
     /// AST patches committed by the stream in progress, shown while `stream_active`.
     #[serde(default)]
     pub stream_lines: usize,
@@ -253,6 +276,8 @@ impl Default for TrustedHostChromeState {
             status_alert: 0,
             edit: TextCursor::default(),
             scroll_y: 0.0,
+            shader_time: 0.0,
+            shader_pointer: Default::default(),
             stream_lines: 0,
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),

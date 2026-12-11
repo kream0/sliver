@@ -4,8 +4,24 @@ use crate::text::{ATLAS_SIZE, GlyphAtlas};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use image::{ImageBuffer, Rgba};
+use std::collections::HashMap;
 use std::path::Path;
 use wgpu::util::DeviceExt;
+
+const FULLSCREEN_VS: &str = "@vertex
+fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+";
+
+/// GPU buffers of one shader drawn in a frame (the n-th shader uses the n-th slot).
+struct ShaderSlot {
+    uniform: wgpu::Buffer,
+    data: wgpu::Buffer,
+    data_cap: usize,
+    bind_group: wgpu::BindGroup,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -28,6 +44,12 @@ pub struct WgpuVectorRenderer {
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
     target_format: wgpu::TextureFormat,
+    shader_bgl: wgpu::BindGroupLayout,
+    shader_layout: wgpu::PipelineLayout,
+    shader_vs: wgpu::ShaderModule,
+    /// Pipelines of model-written shaders by source key, or why the GPU refused one.
+    shader_pipelines: HashMap<u64, Result<wgpu::RenderPipeline, String>>,
+    shader_slots: Vec<ShaderSlot>,
 }
 
 impl WgpuVectorRenderer {
@@ -196,7 +218,35 @@ impl WgpuVectorRenderer {
             mapped_at_creation: false,
         });
 
+        let shader_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let shader_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sliver-shader-bgl"),
+            entries: &[
+                shader_entry(0, wgpu::BufferBindingType::Uniform),
+                shader_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+            ],
+        });
+        let shader_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sliver-shader-layout"),
+            bind_group_layouts: &[Some(&shader_bgl)],
+            immediate_size: 0,
+        });
+        let shader_vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sliver-shader-vs"),
+            source: wgpu::ShaderSource::Wgsl(FULLSCREEN_VS.into()),
+        });
+
         Ok(Self {
+            shader_bgl,
+            shader_layout,
+            shader_vs,
+            shader_pipelines: HashMap::new(),
+            shader_slots: Vec::new(),
             instance,
             adapter_name,
             backend_name,
@@ -214,6 +264,116 @@ impl WgpuVectorRenderer {
 
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    /// Why the GPU refused a shader that naga accepted, by source key.
+    pub fn shader_failure(&self, key: u64) -> Option<&str> {
+        match self.shader_pipelines.get(&key) {
+            Some(Err(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Builds the pipeline of a model-written shader once, inside error scopes: a shader the
+    /// GPU refuses is recorded, never a panic.
+    fn ensure_shader_pipeline(&mut self, key: u64, module: &naga::Module) {
+        if self.shader_pipelines.contains_key(&key) {
+            return;
+        }
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let fs = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sliver-model-shader"),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module.clone())),
+        });
+        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sliver-model-shader-pipeline"),
+            layout: Some(&self.shader_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader_vs,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let validation = pollster::block_on(validation.pop());
+        let internal = pollster::block_on(internal.pop());
+        let result = match validation.or(internal) {
+            Some(e) => {
+                let mut text = e.to_string();
+                text.truncate(400);
+                eprintln!("SLIVER shader: the GPU refused a shader: {}", text.lines().next().unwrap_or_default());
+                crate::shader::record_gpu_failure(key, &text);
+                Err(text)
+            }
+            None => Ok(pipeline),
+        };
+        if self.shader_pipelines.len() > 64 {
+            self.shader_pipelines.clear();
+        }
+        self.shader_pipelines.insert(key, result);
+    }
+
+    fn upload_shaders(&mut self, draws: &[crate::shader::ShaderDraw], scale: f32) {
+        for (i, d) in draws.iter().enumerate() {
+            let floats = d.data.len().max(4);
+            if self.shader_slots.get(i).is_none_or(|s| s.data_cap < floats) {
+                let cap = floats.next_power_of_two();
+                let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sliver-shader-uniform"),
+                    size: std::mem::size_of::<crate::shader::ShaderUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let data = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sliver-shader-data"),
+                    size: (cap * 4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sliver-shader-bg"),
+                    layout: &self.shader_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: data.as_entire_binding() },
+                    ],
+                });
+                let slot = ShaderSlot { uniform, data, data_cap: cap, bind_group };
+                if i < self.shader_slots.len() {
+                    self.shader_slots[i] = slot;
+                } else {
+                    self.shader_slots.push(slot);
+                }
+            }
+            let mut u = d.uniform;
+            u.resolution = u.resolution.map(|v| v * scale);
+            u.origin = u.origin.map(|v| v * scale);
+            u.radius *= scale;
+            u.mouse = [u.mouse[0] * scale, u.mouse[1] * scale, u.mouse[2], u.mouse[3]];
+            u.view = [u.view[0] * scale, u.view[1] * scale, u.view[2], u.view[3]];
+            u.srgb = f32::from(u8::from(self.target_format.remove_srgb_suffix() != self.target_format));
+            let slot = &self.shader_slots[i];
+            self.queue.write_buffer(&slot.uniform, 0, bytemuck::bytes_of(&u));
+            if !d.data.is_empty() {
+                self.queue.write_buffer(&slot.data, 0, bytemuck::cast_slice(&d.data));
+            }
+        }
     }
 
     /// Encodes the two hardware-scissor-separated GPU passes (Guest Workspace + Non-Spoofable Host Chrome)
@@ -284,6 +444,13 @@ impl WgpuVectorRenderer {
                 .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&combined));
         }
 
+        for d in &scene.shaders {
+            self.ensure_shader_pipeline(d.key, &d.module);
+        }
+        self.upload_shaders(&scene.shaders, scale);
+        // Any error left while drawing a model-written shader is caught here, not by the panic handler.
+        let frame_scope = (!scene.shaders.is_empty()).then(|| self.device.push_error_scope(wgpu::ErrorFilter::Validation));
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -321,18 +488,61 @@ impl WgpuVectorRenderer {
             // The scissor works in physical pixels of the target.
             let chrome_y = ((TRUSTED_CHROME_HEIGHT * scale).round() as u32).min(height);
             if guest_len > 0 && height > chrome_y {
-                rpass.set_scissor_rect(0, chrome_y, width, height - chrome_y);
-                rpass.draw(0..6, 0..(guest_len as u32));
+                let mut next = 0u32;
+                for (i, d) in scene.shaders.iter().enumerate() {
+                    let Some(Ok(pipeline)) = self.shader_pipelines.get(&d.key) else {
+                        continue;
+                    };
+                    let at = (d.at.min(guest_len)) as u32;
+                    if at > next {
+                        rpass.set_pipeline(&self.pipeline);
+                        rpass.set_bind_group(0, &self.bind_group, &[]);
+                        rpass.set_vertex_buffer(0, self.instance_buf.slice(..));
+                        rpass.set_scissor_rect(0, chrome_y, width, height - chrome_y);
+                        rpass.draw(0..6, next..at);
+                        next = at;
+                    }
+                    let x0 = ((d.rect.x * scale).floor().max(0.0) as u32).min(width);
+                    let y0 = ((d.rect.y * scale).floor().max(0.0) as u32).clamp(chrome_y, height);
+                    let x1 = (((d.rect.x + d.rect.width) * scale).ceil().max(0.0) as u32).min(width);
+                    let y1 = (((d.rect.y + d.rect.height) * scale).ceil().max(0.0) as u32).clamp(chrome_y, height);
+                    if x1 > x0 && y1 > y0 {
+                        rpass.set_pipeline(pipeline);
+                        rpass.set_bind_group(0, &self.shader_slots[i].bind_group, &[]);
+                        rpass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                        rpass.draw(0..3, 0..1);
+                    }
+                }
+                if (guest_len as u32) > next {
+                    rpass.set_pipeline(&self.pipeline);
+                    rpass.set_bind_group(0, &self.bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.instance_buf.slice(..));
+                    rpass.set_scissor_rect(0, chrome_y, width, height - chrome_y);
+                    rpass.draw(0..6, next..(guest_len as u32));
+                }
             }
 
             // Hardware Scissor Pass 2: Non-Spoofable Trusted Host Chrome & Capability Gate Overlay
             if chrome_len > 0 {
+                rpass.set_pipeline(&self.pipeline);
+                rpass.set_bind_group(0, &self.bind_group, &[]);
+                rpass.set_vertex_buffer(0, self.instance_buf.slice(..));
                 rpass.set_scissor_rect(0, 0, width, height);
                 rpass.draw(0..6, (guest_len as u32)..(total as u32));
             }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(scope) = frame_scope
+            && let Some(e) = pollster::block_on(scope.pop())
+        {
+            let text: String = e.to_string().chars().take(400).collect();
+            eprintln!("SLIVER shader: drawing failed: {}", text.lines().next().unwrap_or_default());
+            for d in &scene.shaders {
+                crate::shader::record_gpu_failure(d.key, &text);
+                self.shader_pipelines.insert(d.key, Err(text.clone()));
+            }
+        }
     }
 
     /// Renders a complete RGBA8 frame on the GPU and downloads pixels to CPU memory (for PNG snapshots & headless Studio).

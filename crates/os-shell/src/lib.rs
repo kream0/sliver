@@ -469,6 +469,12 @@ documents it, without the secret."
                 out.push(format!("`{symbol}` is used as a child but never defined"));
             }
         }
+        for id in &shown {
+            let Some(node) = arena.nodes.get(*id).filter(|n| n.kind == WidgetKind::Shader) else {
+                continue;
+            };
+            out.extend(shader_problems(node, &arena.shaders, &self.host.state));
+        }
         for (target, error) in &self.host.compute_errors {
             // Inline expressions of a replaced line are no longer read by any widget.
             if target.starts_with("__expr_") && !roots.contains(target) {
@@ -782,6 +788,38 @@ loaded. Check how the computes read that data{pick_note}."
         problems.truncate(10);
         problems
     }
+}
+
+/// What keeps a `Shader` widget from drawing: a missing `@shader`, a name the prelude cannot
+/// declare, a compile error (with the line in the shader's own code) or a GPU refusal.
+fn shader_problems(
+    node: &sliver_ui_dsl::UiNode,
+    shaders: &std::collections::BTreeMap<String, sliver_ui_dsl::ShaderDef>,
+    state: &sliver_host_core::ReactiveStateStore,
+) -> Vec<String> {
+    use sliver_renderer::shader;
+    let name = shader::shader_name(node, state);
+    let mut out = Vec::new();
+    for bad in shader::invalid_names(node) {
+        out.push(format!(
+            "`Shader(name: \"{name}\")` cannot pass `{bad}` to its shader: use a plain GLSL name that is not a \
+builtin (`cpu`, `ram_used`, `hist`)"
+        ));
+    }
+    let Some(def) = shaders.get(&name) else {
+        out.push(format!("`Shader(name: \"{name}\")` draws `@shader {name}`, which is not defined"));
+        return out;
+    };
+    let iface = shader::interface_of(node);
+    match shader::compile(&def.code, &iface) {
+        Err(e) => out.push(format!("`@shader {name}` does not compile: {e}")),
+        Ok(_) => {
+            if let Some(e) = shader::gpu_failure(shader::source_key(&def.code, &iface)) {
+                out.push(format!("the GPU refused `@shader {name}`: {e}"));
+            }
+        }
+    }
+    out
 }
 
 /// Replaces each `from` that is not followed by a name character (`$geo.results` but not

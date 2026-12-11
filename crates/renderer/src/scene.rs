@@ -116,13 +116,20 @@ const COL_CRIMSON: [f32; 4] = [0.937, 0.267, 0.267, 1.0];
 pub struct CompiledGpuScene {
     pub guest_instances: Vec<GpuInstance>,
     pub trusted_chrome_instances: Vec<GpuInstance>,
+    /// Model-written shaders, each drawn between two runs of guest instances.
+    pub shaders: Vec<crate::shader::ShaderDraw>,
 }
 
 impl CompiledGpuScene {
     pub fn clear(&mut self) {
         self.guest_instances.clear();
         self.trusted_chrome_instances.clear();
+        self.shaders.clear();
     }
+}
+
+thread_local! {
+    static SHADER_DRAWS: std::cell::RefCell<Vec<crate::shader::ShaderDraw>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Compiles the complete 30-Widget Native Catalog + Non-Spoofable Trusted Host Chrome into GPU instances.
@@ -136,6 +143,7 @@ pub fn compile_frame_scene(
 ) {
     scene.clear();
     atlas.begin_frame();
+    SHADER_DRAWS.with(|d| d.borrow_mut().clear());
 
     if let Some(root_id) = host.arena().root {
         emit_guest_node_recursive(
@@ -166,6 +174,8 @@ pub fn compile_frame_scene(
             COL_TEXT_MUTED,
         );
     }
+
+    scene.shaders = SHADER_DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
 
     emit_trusted_host_chrome(
         &host.chrome,
@@ -1156,6 +1166,20 @@ fn emit_guest_node_recursive(
                         if is_h { COL_ACCENT_CYAN } else { COL_TEXT_PRIMARY },
                     );
                 }
+            }
+        }
+        WidgetKind::Shader => {
+            if let Some(draw) = crate::shader::emit_shader_widget(
+                node,
+                &host.arena().shaders,
+                &host.chrome,
+                state,
+                b,
+                atlas,
+                out,
+                (COL_INPUT_BG, COL_CARD_BTM, COL_BORDER_BRIGHT, COL_TEXT_MUTED),
+            ) {
+                SHADER_DRAWS.with(|d| d.borrow_mut().push(draw));
             }
         }
         WidgetKind::Canvas2D => {

@@ -1,6 +1,6 @@
 use crate::ast::{
     ActionDef, ActionId, ActionTarget, ComputeDef, ComputeId, DiagnosticSeverity, DirtyFlags,
-    InputDef, NodeId, ParseDiagnostic, PropValue, SourceDef, UiNode, UiTreeArena, WidgetKind,
+    InputDef, NodeId, ParseDiagnostic, PropValue, ShaderDef, SourceDef, UiNode, UiTreeArena, WidgetKind,
     normalize_pointer_root,
 };
 use crate::catalog::{arg_slots, resolve_widget_name};
@@ -59,6 +59,8 @@ pub struct StreamingParser {
     pub arena: UiTreeArena,
     line_buffer: String,
     multiline_block: Option<String>,
+    /// An open `@shader name = """` block: its first line and the code read so far.
+    shader_block: Option<(String, String)>,
     brace_balance: i32,
     current_line_no: usize,
     /// The last complete `@compute`, `@action` or `@every` statement: a next line that starts
@@ -72,6 +74,7 @@ impl StreamingParser {
             arena: UiTreeArena::new(),
             line_buffer: String::with_capacity(256),
             multiline_block: None,
+            shader_block: None,
             last_script: None,
             brace_balance: 0,
             current_line_no: 0,
@@ -84,6 +87,7 @@ impl StreamingParser {
             arena,
             line_buffer: String::with_capacity(256),
             multiline_block: None,
+            shader_block: None,
             last_script: None,
             brace_balance: 0,
             current_line_no,
@@ -116,6 +120,11 @@ impl StreamingParser {
                 patches.push(patch);
             }
         }
+        if let Some((head, code)) = self.shader_block.take() {
+            // The stream ended inside the shader: commit what came, the compiler reports the rest.
+            self.current_line_no += 1;
+            patches.push(commit_statement(&mut self.arena, &format!("{head}\n{code}\"\"\""), self.current_line_no));
+        }
         if let Some(block) = self.multiline_block.take() {
             self.brace_balance = 0;
             self.current_line_no += 1;
@@ -138,6 +147,20 @@ impl StreamingParser {
     fn process_raw_line(&mut self, raw: &str) -> Option<LinePatch> {
         self.current_line_no += 1;
         let trimmed = raw.trim();
+
+        // GLSL is kept line by line, as written, until the closing `"""`.
+        if let Some((head, mut code)) = self.shader_block.take() {
+            if trimmed == "\"\"\"" {
+                let statement = format!("{head}\n{code}\"\"\"");
+                return Some(commit_statement(&mut self.arena, &statement, self.current_line_no));
+            }
+            if !trimmed.starts_with("```") {
+                code.push_str(raw.trim_end());
+                code.push('\n');
+            }
+            self.shader_block = Some((head, code));
+            return None;
+        }
 
         // `@compute xs = $rows` then `  .filter(...)` on the next line: one statement.
         if self.multiline_block.is_none() && is_chain_continuation(trimmed) {
@@ -217,6 +240,11 @@ impl StreamingParser {
             });
         }
 
+        if trimmed.starts_with("@shader") && trimmed.ends_with("\"\"\"") && trimmed.matches("\"\"\"").count() == 1 {
+            self.shader_block = Some((trimmed.to_string(), String::new()));
+            return None;
+        }
+
         let delta = brace_delta(trimmed);
         if (trimmed.starts_with('@') || trimmed.contains('=')) && delta > 0 {
             self.brace_balance = delta;
@@ -234,7 +262,7 @@ impl StreamingParser {
 
 /// True when `line` begins a new statement: a directive or a widget definition (`name = Widget(`).
 fn starts_new_statement(line: &str) -> bool {
-    const DIRECTIVES: [&str; 6] = ["@meta", "@state", "@compute", "@action", "@every", "@source"];
+    const DIRECTIVES: [&str; 7] = ["@meta", "@state", "@compute", "@action", "@every", "@source", "@shader"];
     if DIRECTIVES.iter().any(|d| line.starts_with(d)) || line.starts_with("@input") {
         return true;
     }
@@ -340,6 +368,27 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
     arena.committed_lines = arena.committed_lines.max(line_no);
     if !line.trim().is_empty() {
         arena.statements.push(line.trim().to_string());
+    }
+
+    // `@shader name = """` + GLSL lines + `"""`.
+    if let Some(rest) = line.strip_prefix("@shader") {
+        let name: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let code = rest
+            .split_once("\"\"\"")
+            .map(|(_, body)| body.rsplit_once("\"\"\"").map_or(body, |(code, _)| code))
+            .unwrap_or("")
+            .trim_start_matches('\n')
+            .to_string();
+        if name.is_empty() {
+            return degrade_line(arena, line, line_no, "@shader needs a name: `@shader glow = \"\"\"`".to_string());
+        }
+        arena.shaders.insert(name.clone(), ShaderDef { code, line: line_no });
+        arena.revision += 1;
+        return LinePatch::DataDeclared { line: line_no, name };
     }
 
     // 1. Handle `@compute ident = <raw JS expression>` directly before general token parsing
@@ -1592,4 +1641,33 @@ pub fn arena_to_equivalent_verbose_json(arena: &UiTreeArena) -> Value {
         "computed": computes,
         "root": root_json,
     })
+}
+
+#[cfg(test)]
+mod shader_tests {
+    use super::*;
+
+    #[test]
+    fn a_shader_block_keeps_its_glsl_lines_and_folds_by_name() {
+        let doc = "@shader glow = \"\"\"\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n    // a { in a comment\n    fragColor = vec4(1.0);\n}\n\"\"\"\nroot = Shader(name: \"glow\", inputs: {cpu: $cpu}, height: 300)\n@shader glow = \"\"\"\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(0.5); }\n\"\"\"\n";
+        let mut parser = StreamingParser::new();
+        parser.parse_document(doc);
+        let shader = &parser.arena.shaders["glow"];
+        assert_eq!(shader.code, "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.5); }\n");
+        let root = parser.arena.root.unwrap();
+        assert_eq!(parser.arena.nodes[root].kind, WidgetKind::Shader);
+        let folded = crate::fold::fold_statements(&parser.arena.statements);
+        assert_eq!(folded.matches("@shader glow").count(), 1);
+        assert!(folded.contains("c = vec4(0.5)"));
+        let mut again = StreamingParser::new();
+        again.parse_document(&folded);
+        assert_eq!(again.arena.shaders["glow"].code, shader.code);
+    }
+
+    #[test]
+    fn an_unclosed_shader_is_committed_at_the_end_of_the_stream() {
+        let mut parser = StreamingParser::new();
+        parser.parse_document("@shader s = \"\"\"\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }");
+        assert!(parser.arena.shaders["s"].code.contains("mainImage"));
+    }
 }

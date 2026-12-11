@@ -76,6 +76,8 @@ pub enum WidgetKind {
     Chart,
     Sparkline,
     Canvas2D,
+    /// GPU fragment shader written by the model (`@shader`), drawn in the widget's box.
+    Shader,
     // Rich Content & Navigation (7)
     Markdown,
     CodeView,
@@ -115,6 +117,7 @@ impl WidgetKind {
             Self::Chart => "Chart",
             Self::Sparkline => "Sparkline",
             Self::Canvas2D => "Canvas2D",
+            Self::Shader => "Shader",
             Self::Markdown => "Markdown",
             Self::CodeView => "CodeView",
             Self::CommandBar => "CommandBar",
@@ -349,6 +352,14 @@ pub struct WorkspaceMeta {
 /// The host fetches the URL (HTTPS GET, JSON), stores the picked part in `$name`, and keeps
 /// `$name_status` ("waiting", "loading", "ok", "error"), `$name_error` and `$name_updated` (time of
 /// the last good read) up to date.
+/// GLSL written by the model: Shadertoy's `mainImage`, run on the GPU for each pixel.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShaderDef {
+    pub code: String,
+    /// Line of the `@shader` statement: compile errors are reported from it.
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SourceDef {
     pub name: String,
@@ -428,6 +439,9 @@ pub struct UiTreeArena {
     /// `@input name = { label: ... }` values the host asks the user for.
     #[serde(default)]
     pub inputs: BTreeMap<String, InputDef>,
+    /// `@shader name = """ ... """` GLSL sources, drawn by `Shader(name: ...)` widgets.
+    #[serde(default)]
+    pub shaders: BTreeMap<String, ShaderDef>,
     pub meta: WorkspaceMeta,
     pub diagnostics: Vec<ParseDiagnostic>,
     pub committed_lines: usize,
@@ -458,6 +472,7 @@ impl UiTreeArena {
             timers: BTreeMap::new(),
             sources: BTreeMap::new(),
             inputs: BTreeMap::new(),
+            shaders: BTreeMap::new(),
             meta: WorkspaceMeta::default(),
             diagnostics: Vec::new(),
             committed_lines: 0,

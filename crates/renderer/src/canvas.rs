@@ -165,6 +165,20 @@ pub fn emit_canvas_widget(
     painter.draw(&commands);
 }
 
+/// Canvas commands drawn over a `Shader` widget, in `view` units fitted to `area`.
+pub fn emit_overlay(commands: &Value, area: LayoutBox, view: Option<&Value>, atlas: &mut GlyphAtlas, out: &mut Vec<GpuInstance>) {
+    let view = CanvasView::fit(area, view.and_then(view_box));
+    let mut painter = Painter {
+        view,
+        clip: area,
+        atlas,
+        out,
+        budget: MAX_COMMANDS,
+        triangles: MAX_TRIANGLES,
+    };
+    painter.draw(commands);
+}
+
 struct Painter<'a> {
     view: CanvasView,
     clip: LayoutBox,

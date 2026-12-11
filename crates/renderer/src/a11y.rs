@@ -128,7 +128,7 @@ const fn map_widget_role(kind: WidgetKind) -> Role {
         WidgetKind::Progress => Role::ProgressIndicator,
         WidgetKind::VirtualTable => Role::Table,
         WidgetKind::Chart | WidgetKind::Sparkline => Role::GraphicsObject,
-        WidgetKind::Canvas2D => Role::Canvas,
+        WidgetKind::Canvas2D | WidgetKind::Shader => Role::Canvas,
         WidgetKind::Markdown => Role::Document,
         WidgetKind::CodeView => Role::Code,
         WidgetKind::CommandBar => Role::Search,

@@ -301,6 +301,8 @@ async fn run_gpu_render_cli(args: &[String]) -> Result<()> {
     if let Some(px) = parse_flag_u32(args, "--scroll") {
         rt.host.chrome.scroll_y = px as f32;
     }
+    // Shaders are drawn at a fixed time, so two renders of a workspace match.
+    rt.host.chrome.shader_time = parse_flag_str(args, "--time").and_then(|t| t.parse().ok()).unwrap_or(2.0);
 
     if args.iter().any(|a| a == "--sources") {
         // One pass of the source manager without network: the setup panel and the waiting states.
@@ -843,14 +845,25 @@ async fn check_workspace_live(path: &str, args: &[String]) -> Result<serde_json:
         std::fs::write(&fixed, &rt.host.dsl_transcript)?;
         report["live"]["fixed_file"] = serde_json::Value::String(fixed);
     }
-    if let Some(out) = out {
+    rt.host.chrome.shader_time = 2.0;
+    let has_shader = rt.host.arena().nodes.values().any(|n| n.kind == sliver_ui_dsl::WidgetKind::Shader);
+    let mut flat = Vec::new();
+    if out.is_some() || has_shader {
         let mut gpu_host = HeadlessGpuSurfaceHost::new(1440, 900, DeploymentMode::HeadlessGpuAppliance)?;
         let _ = rt.render_frame(&mut gpu_host)?;
-        gpu_host.export_png(&mut rt.host, std::path::Path::new(&out))?;
+        if has_shader {
+            flat = gpu_host.flat_shaders(&mut rt.host)?;
+        }
+        if let Some(out) = out {
+            gpu_host.export_png(&mut rt.host, std::path::Path::new(&out))?;
+        }
     }
     // Interactions with the data loaded: their errors count too.
     let probe = probe_interactions(&mut rt).await;
     let mut after = rt.workspace_problems();
+    after.extend(flat.into_iter().map(|name| {
+        format!("`@shader {name}` draws one flat color: it must vary with `fragCoord`, `iTime` and its inputs")
+    }));
     // A source that never starts although its data arrived is a failure the user would see.
     after.extend(rt.stuck_sources().into_iter().map(|(source, key)| {
         format!("`@source {source}` never starts: `${key}` stays empty although its data has loaded")

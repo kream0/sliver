@@ -121,6 +121,15 @@ pub struct DesktopKioskWindowApp {
     canvas_engaged: Option<NodeId>,
     /// Wheel or pinch movement over a canvas, summed until the next frame: (canvas, x, y, delta).
     pending_wheel: Option<(HitRegion, f32, f32, f32)>,
+    /// `@shader` name under a held left button, and the last cursor position.
+    shader_drag: Option<(String, (f32, f32))>,
+    /// A visible shader is animated: a frame is drawn about every 16 ms.
+    shader_animating: bool,
+    /// Frames in a row that took too long while a shader was animated.
+    shader_slow_frames: u32,
+    /// Animation stopped after slow frames; a click in a shader starts it again.
+    shader_paused: bool,
+    last_frame_at: Instant,
     /// Per source: the read plan last printed, and whether its last read succeeded.
     source_log: BTreeMap<String, (String, bool)>,
     /// Next run of each `@every` timer, by action name.
@@ -196,6 +205,11 @@ impl DesktopKioskWindowApp {
             canvas_drag: None,
             canvas_engaged: None,
             pending_wheel: None,
+            shader_drag: None,
+            shader_animating: false,
+            shader_slow_frames: 0,
+            shader_paused: false,
+            last_frame_at: Instant::now(),
             source_log: BTreeMap::new(),
             timer_due: BTreeMap::new(),
             timer_failed: BTreeSet::new(),
@@ -259,6 +273,21 @@ impl DesktopKioskWindowApp {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    /// Keeps a visible shader animated, and stops the animation after slow frames: a shader the
+    /// GPU cannot draw in time must not freeze the window.
+    fn after_frame(&mut self, took: Duration) {
+        let has_shader = self.renderer.as_ref().is_some_and(|r| !r.scene.shaders.is_empty());
+        if has_shader && !self.shader_paused {
+            self.shader_slow_frames = if took > Duration::from_millis(150) { self.shader_slow_frames + 1 } else { 0 };
+            if self.shader_slow_frames >= 4 {
+                self.shader_paused = true;
+                println!("SLIVER shader: animation paused, {} ms a frame", took.as_millis());
+                self.set_alert("Shader paused: each frame took too long. Click it to start it again.".to_string(), 1);
+            }
+        }
+        self.shader_animating = has_shader && !self.shader_paused;
     }
 
     fn scale_factor(&self) -> f64 {
@@ -846,6 +875,18 @@ impl DesktopKioskWindowApp {
             WidgetKind::Select => self.cycle_select(&hit),
             WidgetKind::Tabs => self.select_tab(&hit, cx, cy),
             WidgetKind::List => self.select_list_item(&hit, cy),
+            WidgetKind::Shader => {
+                self.canvas_engaged = Some(hit.node_id);
+                if self.shader_paused {
+                    self.shader_paused = false;
+                    self.shader_slow_frames = 0;
+                }
+                if let Some(name) = self.shader_name_of(&hit) {
+                    self.shader_pointer(&name, &hit, true);
+                    self.shader_drag = Some((name, (cx, cy)));
+                }
+                self.request_redraw();
+            }
             WidgetKind::Canvas2D => {
                 self.canvas_engaged = Some(hit.node_id);
                 let last = self.canvas_point(&hit, cx, cy);
@@ -859,6 +900,70 @@ impl DesktopKioskWindowApp {
             }
             _ => self.request_redraw(),
         }
+    }
+
+    fn shader_name_of(&self, hit: &HitRegion) -> Option<String> {
+        self.node_of(hit)
+            .map(|n| sliver_renderer::shader::shader_name(n, &self.runtime.host.state))
+            .filter(|n| !n.is_empty())
+    }
+
+    fn shader_hit(&self) -> Option<HitRegion> {
+        let (cx, cy) = self.cursor_pos;
+        self.renderer.as_ref().and_then(|r| {
+            r.layout
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|h| h.kind == WidgetKind::Shader && h.rect.contains(cx, cy))
+                .cloned()
+        })
+    }
+
+    /// Writes the cursor position (from the bottom left of the shader box) into the shader's input.
+    fn shader_pointer(&mut self, name: &str, hit: &HitRegion, pressed: bool) {
+        let (cx, cy) = self.cursor_pos;
+        let p = self.runtime.host.chrome.shader_pointer.entry(name.to_string()).or_default();
+        p.x = (cx - hit.rect.x).clamp(0.0, hit.rect.width);
+        p.y = (hit.rect.y + hit.rect.height - cy).clamp(0.0, hit.rect.height);
+        p.pressed = pressed;
+    }
+
+    fn on_shader_cursor_moved(&mut self) {
+        let (cx, cy) = self.cursor_pos;
+        if let Some((name, last)) = self.shader_drag.clone() {
+            let p = self.runtime.host.chrome.shader_pointer.entry(name.clone()).or_default();
+            p.drag_x += cx - last.0;
+            p.drag_y -= cy - last.1;
+            self.shader_drag = Some((name, (cx, cy)));
+        }
+        let Some(hit) = self.shader_hit() else {
+            return;
+        };
+        if let Some(name) = self.shader_name_of(&hit) {
+            let pressed = self.shader_drag.as_ref().is_some_and(|(n, _)| *n == name);
+            self.shader_pointer(&name, &hit, pressed);
+            if !self.shader_animating {
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Wheel over a shader: zoom in its input. Same page rule as a canvas.
+    fn on_shader_wheel(&mut self, delta: f32, force: bool) -> bool {
+        let Some(hit) = self.shader_hit() else {
+            return false;
+        };
+        if !force && self.page_overflow() > 0.0 && self.canvas_engaged != Some(hit.node_id) {
+            return false;
+        }
+        let Some(name) = self.shader_name_of(&hit) else {
+            return false;
+        };
+        let p = self.runtime.host.chrome.shader_pointer.entry(name).or_default();
+        p.zoom = (p.zoom * (delta * 0.0025).exp()).clamp(0.02, 50.0);
+        self.request_redraw();
+        true
     }
 
     /// Cursor position in the view units of the canvas under `hit`.
@@ -893,6 +998,11 @@ impl DesktopKioskWindowApp {
     fn on_left_release(&mut self) {
         self.dragging_slider = None;
         self.text_drag = false;
+        if let Some((name, _)) = self.shader_drag.take() {
+            if let Some(p) = self.runtime.host.chrome.shader_pointer.get_mut(&name) {
+                p.pressed = false;
+            }
+        }
         self.flush_canvas_input();
         let Some(drag) = self.canvas_drag.take() else {
             return;
@@ -1886,7 +1996,14 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
         let timers = self.run_due_timers();
         let sources = self.run_sources();
         let repairs = self.run_waiting_repairs();
-        let next = [timers, sources, repairs].into_iter().flatten().min();
+        let shader = self.shader_animating.then(|| {
+            let due = self.last_frame_at + Duration::from_millis(16);
+            if Instant::now() >= due {
+                self.request_redraw();
+            }
+            due.max(Instant::now() + Duration::from_millis(4))
+        });
+        let next = [timers, sources, repairs, shader].into_iter().flatten().min();
         match next {
             Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -1954,6 +2071,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 if self.text_drag {
                     self.drag_in_field();
                 }
+                self.on_shader_cursor_moved();
                 if let Some(id) = self.canvas_engaged {
                     let (cx, cy) = self.cursor_pos;
                     let inside = self.renderer.as_ref().is_some_and(|r| {
@@ -1969,12 +2087,14 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                     MouseScrollDelta::PixelDelta(p) => (p.y / self.scale_factor()) as f32,
                 };
-                if !self.on_history_wheel(dy) && !self.on_canvas_wheel(dy, false) {
+                if !self.on_history_wheel(dy) && !self.on_canvas_wheel(dy, false) && !self.on_shader_wheel(dy, false) {
                     self.scroll_page(dy);
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                self.on_canvas_wheel(delta as f32 * 300.0, true);
+                if !self.on_canvas_wheel(delta as f32 * 300.0, true) {
+                    self.on_shader_wheel(delta as f32 * 300.0, true);
+                }
             }
             WindowEvent::DroppedFile(path) => self.on_file_dropped(path),
             WindowEvent::MouseInput {
@@ -2010,6 +2130,11 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 self.flush_canvas_input();
                 self.sync_field_scroll();
                 let scale = self.scale_factor() as f32;
+                let frame_start = Instant::now();
+                self.last_frame_at = frame_start;
+                if !self.shader_paused {
+                    self.runtime.host.chrome.shader_time = self.opened_at.elapsed().as_secs_f32();
+                }
                 if let (Some(surface), Some(cfg), Some(renderer)) = (
                     &self.surface,
                     &self.surface_config,
@@ -2032,6 +2157,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                         renderer.gpu.queue.present(frame);
                     }
                 }
+                self.after_frame(frame_start.elapsed());
             }
             _ => {}
         }

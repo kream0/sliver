@@ -86,6 +86,10 @@ impl HeadlessGpuSurfaceHost {
         })
     }
 
+    pub fn flat_shaders(&mut self, host: &mut HostCore) -> Result<Vec<String>> {
+        self.renderer.flat_shaders(host, self.width, self.height)
+    }
+
     pub fn export_png(&mut self, host: &mut HostCore, path: impl AsRef<Path>) -> Result<FrameStats> {
         self.renderer
             .render_png_snapshot(host, self.width, self.height, path)

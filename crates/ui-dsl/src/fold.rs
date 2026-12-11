@@ -16,6 +16,7 @@ enum Key {
     Every(String),
     Source(String),
     Input(String),
+    Shader(String),
     Compute(String),
     Action(String),
     Node(String),
@@ -31,7 +32,7 @@ impl Key {
 
     fn name(&self) -> Option<&str> {
         match self {
-            Key::Compute(n) | Key::Action(n) | Key::Node(n) => Some(n),
+            Key::Compute(n) | Key::Action(n) | Key::Node(n) | Key::Shader(n) => Some(n),
             _ => None,
         }
     }
@@ -74,6 +75,9 @@ fn key_of(statement: &str) -> Option<Key> {
     }
     if let Some(n) = directive("@compute") {
         return Some(Key::Compute(n));
+    }
+    if let Some(n) = directive("@shader") {
+        return Some(Key::Shader(n));
     }
     if let Some(n) = directive("@action") {
         return Some(Key::Action(n));
@@ -250,6 +254,7 @@ pub fn named_statements(text: &str) -> BTreeMap<String, String> {
             Some(Key::Every(ms)) => format!("@every {ms}"),
             Some(Key::Source(n)) => format!("@source {n}"),
             Some(Key::Input(n)) => format!("@input {n}"),
+            Some(Key::Shader(n)) => format!("@shader {n}"),
             Some(Key::Compute(n)) | Some(Key::Node(n)) => n,
             Some(Key::Action(n)) => format!("@{n}"),
             Some(Key::BareRoot) => "root".to_string(),

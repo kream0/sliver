@@ -14,7 +14,7 @@ pub struct WidgetSpec {
 }
 
 /// Complete 30-Primitive Native GPU Widget Catalog (zero CSS boilerplate).
-pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
+pub static NATIVE_CATALOG: [WidgetSpec; 31] = [
     WidgetSpec {
         kind: WidgetKind::Stack,
         name: "Stack",
@@ -201,6 +201,14 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         summary: "Vector drawing surface (see the Canvas2D section): diagrams, gauges, maps, 2D and 3D scenes the mouse can drive",
     },
     WidgetSpec {
+        kind: WidgetKind::Shader,
+        name: "Shader",
+        category: "telemetry",
+        signature: "Shader(name: str, inputs?: {name: $ptr}, series?: {name: $ptr}, height?: num, overlay?: $ptr)",
+        a11y_role: "Canvas",
+        summary: "GPU pixel canvas running your @shader GLSL (see the Shader section): art, fractals, organic and 3D scenes",
+    },
+    WidgetSpec {
         kind: WidgetKind::Markdown,
         name: "Markdown",
         category: "content",
@@ -293,6 +301,7 @@ pub fn resolve_widget_name(raw: &str) -> Option<ResolvedWidget> {
         "Chart" => Some(WidgetKind::Chart),
         "Sparkline" => Some(WidgetKind::Sparkline),
         "Canvas2D" => Some(WidgetKind::Canvas2D),
+        "Shader" => Some(WidgetKind::Shader),
         "Markdown" => Some(WidgetKind::Markdown),
         "CodeView" => Some(WidgetKind::CodeView),
         "CommandBar" => Some(WidgetKind::CommandBar),
@@ -328,6 +337,7 @@ pub fn resolve_widget_name(raw: &str) -> Option<ResolvedWidget> {
         "metric" | "kpi" => (WidgetKind::Stat, None),
         "pill" | "tag" | "chip" => (WidgetKind::Badge, None),
         "canvas" => (WidgetKind::Canvas2D, None),
+        "shader" | "glsl" | "shadertoy" => (WidgetKind::Shader, None),
         "image" | "video" | "audio" | "media" => (WidgetKind::MediaView, None),
         "scrollview" => (WidgetKind::Scroll, None),
         "separator" | "hr" => (WidgetKind::Divider, None),
@@ -415,6 +425,7 @@ pub fn arg_slots(kind: WidgetKind) -> &'static [ArgSlot] {
         WidgetKind::Chart => &[("kind", &["type"]), ("series", &["data", "values", "points"])],
         WidgetKind::Sparkline => &[("points", &["data", "values", "series"]), ("color", &[])],
         WidgetKind::Canvas2D => &[("commands", &["points", "data"]), ("height", &["h"])],
+        WidgetKind::Shader => &[("name", &["shader", "src", "source", "code"]), ("height", &["h"])],
         WidgetKind::MediaView => &[("source", &["src", "url"]), ("height", &["h"])],
         WidgetKind::Markdown => &[("content", &["text", "source", "md"])],
         WidgetKind::CodeView => &[("code", &["content", "source", "text"]), ("lang", &["language"])],
@@ -444,6 +455,7 @@ Never wrap in markdown fences or prose. Every line MUST commit independently on 
 one `@every` per interval, with all its work in one script)\n\
 6b. `@source name = { url: \"https://...\", pick?: \"path\", every?: seconds }` or `{ file: \"csv\", label: \"...\" }` (real data, see Data sources)\n\
 6c. `@input key = { label: \"...\", placeholder?: \"...\", help?: \"...\", secret?: true, host?: \"api.host\" }` (a value the user must give)\n\
+6d. `@shader name = \"\"\"` alone on a line, then GLSL lines, then `\"\"\"` alone on a line (a GPU program, see Shader)\n\
 7. State pointers use `$key` (e.g. `$query`, `$filtered_rows`).\n\
 8. A `@compute`, `@action` or `@state` may span several lines while its brackets are open.\n\n\
 ## Rules\n\
@@ -500,38 +512,63 @@ A secret never goes in a URL or in `@state`; the generated interface cannot read
 - The host keeps `$name_status` (\"waiting\", \"loading\", \"ok\", \"error\"), `$name_error`, `$name_updated` (the local time of the last read as display text, like \"14:05:09\": show it as it is) \
 and `$name_updated_ms` (the same time in epoch milliseconds, 0 before the first read). \
 Show the status and the error near the data. Computes must accept `null` before the data arrives: `($tx || []).filter(...)`.\n\n\
-## Canvas2D: drawings, diagrams, 2D and 3D scenes\n\
-- `Canvas2D(commands: $scene, height: 460, view: [800, 460], on_drag: @orbit, on_wheel: @zoom_by, on_click: @pick)`.\n\
+## Canvas2D: drawings, diagrams and 2D scenes\n\
+- `Canvas2D(commands: $scene, height: 460, view: [800, 460], on_drag: @pan, on_wheel: @zoom_by, on_click: @pick)`.\n\
 - `view: [w, h]` is the coordinate box of the commands, scaled to fit the widget; y grows downward.\n\
-- Commands are objects: `{type: \"line\", x1, y1, x2, y2}`, `{type: \"polyline\", points: [[x, y], ...], closed?}`, \
-`{type: \"circle\", x, y, r}`, `{type: \"ellipse\", x, y, rx, ry}`, `{type: \"arc\", x, y, r, start, end}` (radians), \
-`{type: \"rect\", x, y, w, h}`, `{type: \"text\", x, y, text, size?, align?}`. \
-Style keys: `stroke`, `fill` (CSS colors), `lineWidth` (screen pixels), `opacity`. \
-`fill` fills rect, circle, ellipse, polyline (closed for the fill, concave allowed) and arc (a pie slice); \
-with `fill` alone there is no outline, add `stroke` for one.\n\
+- Commands are objects: `{type: \"line\", x1, y1, x2, y2}`, `{type: \"polyline\", points: [[x, y], ...], closed?}`, `{type: \"circle\", x, y, r}`, `{type: \"ellipse\", x, y, rx, ry}`, `{type: \"arc\", x, y, r, start, end}` (radians), `{type: \"rect\", x, y, w, h}`, `{type: \"text\", x, y, text, size?, align?}`. Style keys: `stroke`, `fill` (CSS colors), `lineWidth` (screen pixels), `opacity`. `fill` fills rect, circle, ellipse, polyline (closed for the fill, concave allowed) and arc (a pie slice); with `fill` alone there is no outline, add `stroke` for one.\n\
 - Build `commands` in a `@compute` from state; the scene changes when the state changes.\n\
 - `on_drag` receives `{x, y, dx, dy}` in view units, `on_wheel` receives `{x, y, delta}` (delta > 0 zooms in), `on_click` receives `{x, y}`.\n\
-- 3D: keep the angles in `@state`; the `@compute` rotates each 3D point, projects it with perspective and draws edges as lines, \
-back edges dimmer. Mouse rotation is an `on_drag` action that adds `dx` and `dy` to the angles.\n\
-- 3D axes: y points up. The projection subtracts y (`230 - y * s`), so \"on top of\" means a larger y and shows higher on screen.\n\
-- Size the drawing to fill most of its view box, and give the canvas the free height of the window.\n\n\
+- Size the drawing to fill most of its view box, and give the canvas the free height of the window.\n\
+\n\
+## Shader: 3D scenes, fractals, organic and generative visuals\n\
+- Use a `Shader` whenever the request asks for a visual rather than a plain chart or table: 3D objects or scenes, fractals, a \"living\", organic or biological view, art, particles, fluids, a simulation. You write the pixels on the GPU: invent the look the request suggests instead of falling back to a chart or to wireframe lines.\n\
+- `Shader(name: \"flow\", inputs: {cpu: $cpu, mem: $mem}, series: {cores: $core_list, hist: $cpu_hist}, height: 520)` draws `@shader flow`. Each `inputs` key becomes a GLSL function `float cpu()`; each `series` key becomes `float cores(int i)` and `int cores_len()`. Inputs are raw numbers (a percent is 0 to 100): scale them in GLSL. A series is a list of numbers: turn objects into numbers in a `@compute` (`($stats_history || []).map(s => s.cpu)`).\n\
+- Write Shadertoy GLSL: `void mainImage(out vec4 fragColor, in vec2 fragCoord)`, with `fragCoord` in pixels from the bottom left of the widget. Built in: `iResolution` (vec3, pixels), `iTime` (seconds), `iMouse` (vec4: x, y in pixels, z is 1 while the button is down), `iDrag` (vec2: pixels dragged since the start, x right, y up), `iZoom` (float, 1 at the start, the wheel changes it). No textures, no `iChannel`, no `#version`, no `uniform` or `in`/`out` declarations.\n\
+- GLSL is strict: write floats with a dot (`1.0`), convert ints (`float(i)`), define a function before you call it, give every loop a constant bound (128 steps at most) and `break` early.\n\
+- Mouse: rotate a 3D camera with `iDrag` and move it closer with `iZoom`; y points up in 3D. Draw 3D with signed distance functions and raymarching, with light and shading, so solids look solid.\n\
+- Data that changes (`cpu()`, a series) can drive size, speed, color, branching or turbulence: the visual moves when the data moves.\n\
+- `overlay: $labels` with `view: [w, h]` draws Canvas2D commands over the shader (labels, values). Put exact numbers in `Stat`s or the overlay: a shader shows shape and motion.\n\
+- An edit that changes the shader sends the whole `@shader` block again.\n\
+\n\
 ## Example: 3D object rotated with the mouse\n\
 @meta { title: \"Cube viewer\" }\n\
-@state { yaw: 0.6, pitch: 0.4, zoom: 1, spin: false }\n\
-@compute scene = (() => {\n\
-  const cy = Math.cos($yaw), sy = Math.sin($yaw), cp = Math.cos($pitch), sp = Math.sin($pitch);\n\
-  const proj = ([x, y, z]) => { const x1 = x * cy + z * sy, z1 = z * cy - x * sy; const y2 = y * cp + z1 * sp, z2 = z1 * cp - y * sp; const s = 400 * $zoom / (4 + z2); return [400 + x1 * s, 230 - y2 * s, z2]; };\n\
-  const v = [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]].map(proj);\n\
-  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];\n\
-  return edges.map(([a, b]) => ({ type: \"line\", x1: v[a][0], y1: v[a][1], x2: v[b][0], y2: v[b][1], lineWidth: 2, stroke: v[a][2] + v[b][2] > 0 ? \"#33507a\" : \"#5cc8ff\" }));\n\
-})()\n\
-@action orbit(e) = $yaw = $yaw + e.dx * 0.01, $pitch = Math.max(-1.5, Math.min(1.5, $pitch + e.dy * 0.01))\n\
-@action zoom_by(e) = $zoom = Math.max(0.3, Math.min(4, $zoom * (1 + e.delta * 0.002)))\n\
-@action reset() = $yaw = 0.6, $pitch = 0.4, $zoom = 1\n\
-@every 33 = if ($spin) $yaw = $yaw + 0.02\n\
-root = Stack(children: [toolbar, Canvas2D(commands: $scene, height: 460, view: [800, 460], on_drag: @orbit, on_wheel: @zoom_by)], gap: 12)\n\
-toolbar = Stack(children: [Toggle(binding: $spin, label: \"Auto-rotate\"), Slider(binding: $zoom, min: 0.3, max: 4, label: \"Zoom\"), Button(\"Reset view\", @reset, \"ghost\")], dir: \"row\", gap: 12)\n\n\
-## Strict 30-Primitive Native GPU Catalog\n",
+@shader scene = \"\"\"\n\
+float sdBox(vec3 p, vec3 b) { vec3 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0); }\n\
+float map(vec3 p) { return sdBox(p, vec3(0.8)) - 0.05; }\n\
+vec3 normalAt(vec3 p) {\n\
+    vec2 e = vec2(0.001, 0.0);\n\
+    return normalize(vec3(map(p + e.xyy) - map(p - e.xyy), map(p + e.yxy) - map(p - e.yxy), map(p + e.yyx) - map(p - e.yyx)));\n\
+}\n\
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
+    vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;\n\
+    float yaw = 0.6 + iDrag.x * 0.01;\n\
+    float pitch = clamp(0.4 + iDrag.y * 0.01, -1.4, 1.4);\n\
+    vec3 ro = vec3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw)) * (5.5 / iZoom);\n\
+    vec3 fw = normalize(-ro);\n\
+    vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));\n\
+    vec3 up = cross(rt, fw);\n\
+    vec3 rd = normalize(uv.x * rt + uv.y * up + 1.6 * fw);\n\
+    vec3 col = mix(vec3(0.03, 0.04, 0.07), vec3(0.08, 0.10, 0.16), uv.y + 0.5);\n\
+    float t = 0.0;\n\
+    for (int i = 0; i < 96; i++) {\n\
+        vec3 p = ro + rd * t;\n\
+        float d = map(p);\n\
+        if (d < 0.001) {\n\
+            vec3 n = normalAt(p);\n\
+            float diff = max(dot(n, normalize(vec3(0.6, 0.8, 0.4))), 0.0);\n\
+            col = vec3(0.2, 0.6, 1.0) * (0.25 + 0.75 * diff);\n\
+            break;\n\
+        }\n\
+        t += d;\n\
+        if (t > 20.0) break;\n\
+    }\n\
+    fragColor = vec4(col, 1.0);\n\
+}\n\
+\"\"\"\n\
+root = Stack(children: [Text(\"Drag to rotate, scroll to zoom.\"), Shader(name: \"scene\", height: 520)], gap: 12)\n\
+\n\
+\n\
+## Native GPU Catalog\n",
     );
     for spec in &NATIVE_CATALOG {
         out.push_str("- `");

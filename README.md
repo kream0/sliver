@@ -40,7 +40,7 @@ User Input / Shortcut ──► [1. Local EventBus & HostCore] ──► < 1 ms 
 
 | Crate | Layer | Responsibilities |
 | --- | --- | --- |
-| `crates/ui-dsl` (`sliver-ui-dsl`) | Layer 2 | Zero-copy line lexer, fault-tolerant streaming parser, forward-reference placeholder resolution, fuzzy alias autofix, strict 30-primitive catalog, A2UI v1.0 manifest, BPE token analyzer |
+| `crates/ui-dsl` (`sliver-ui-dsl`) | Layer 2 | Zero-copy line lexer, fault-tolerant streaming parser, forward-reference placeholder resolution, fuzzy alias autofix, 31-primitive catalog, `@shader` GLSL blocks, A2UI v1.0 manifest, BPE token analyzer |
 | `crates/host-core` (`sliver-host-core`) | Layer 1 & 5 | Reactive JSON-Pointer state store (`$var` & `/rfc6901/ptr`), topological `@compute` Dirty-DAG, `<50 µs` Undo/Redo ring, 3-Tier Zero-Trust Capability Broker, HMAC portal handles, SHA-256 hash-chained audit ledger, OS Keychain `HostSecretVault`, SQLite WAL snapshots |
 | `crates/sandbox` (`sliver-sandbox`) | Layer 3 | **Tier 1:** Worker-thread-isolated QuickJS-NG (`rquickjs` v0.15) with mandatory `set_max_stack_size`, heap limit, watchdog isolate recreation, and zero ambient globals. **Tier 2:** Fuel-metered `wasmtime` v51 native engine + AOT `.cwasm` serialization |
 | `crates/renderer` (`sliver-renderer`) | Layer 1 | `SurfaceHost` trait, `Taffy` v0.16 Flexbox/Grid dirty-subtree layout, `ab_glyph` dynamic `1024×1024` GPU glyph atlas (`Inter` + `JetBrains Mono` + bare-metal fallback), WGSL instanced SDF/Vector/Glyph shader, hardware-scissor Trusted Host Chrome overlay, `AccessKit` v0.25 tree |
@@ -63,12 +63,12 @@ main = VirtualTable($filtered_rows, ["ticker", "price", "status"])
 @action reset() = query = ""; min_price = 0
 ```
 
-### Strict 30-Primitive Native GPU Catalog
+### Native GPU Catalog (31 primitives)
 
 - **Layout & Surfaces (6):** `Stack`, `Grid`, `Split`, `Tabs`, `Scroll`, `Card`
 - **Typography & Structure (5):** `Title`, `Text`, `Badge`, `Divider`, `Spacer`
 - **Zero-Latency Controls (6):** `Button`, `Input`, `Slider`, `Toggle`, `Select`, `Checkbox`
-- **Telemetry & Vector Data (6):** `Progress`, `Stat`, `VirtualTable`, `Chart`, `Sparkline`, `Canvas2D`
+- **Telemetry & Vector Data (7):** `Progress`, `Stat`, `VirtualTable`, `Chart`, `Sparkline`, `Canvas2D`, `Shader`
 - **Rich Content & Navigation (7):** `Markdown`, `CodeView`, `CommandBar`, `List`, `Tree`, `Avatar`, `MediaView`
 
 ---
@@ -170,6 +170,29 @@ A workspace reads real data with `@source` and asks the user for missing values 
 - **Network:** a source reads HTTPS `GET` JSON or CSV. The host refuses private and loopback addresses, and asks before the first request to each host.
 - **Secrets:** a `secret: true` value stays in memory. The host sends it only in a header, and only to its `host`.
 - **Automatic repairs:** when an API refuses a request (HTTP 4xx), the model gets the source name and the status code, once per source. When loaded data makes a widget fail, the model gets the error messages without their quoted parts, once per window.
+
+### Shaders: visuals the model writes on the GPU
+
+For 3D scenes, fractals, organic or generative views, the model writes its own fragment shader in Shadertoy GLSL. A `Shader` widget runs it on the GPU in its box:
+
+```text
+@source sys = { system: "stats", every: 1, keep: 60 }
+@compute cpu = ($sys || {}).cpu || 0
+@compute cores = ($sys || {}).cores || []
+@shader cell = """
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;
+    float r = 0.25 + 0.002 * cpu() + 0.02 * sin(atan(uv.y, uv.x) * float(cores_len()) + iTime);
+    fragColor = vec4(vec3(0.1, 0.8, 0.6) * (1.0 - smoothstep(0.0, 0.01, abs(length(uv) - r))), 1.0);
+}
+"""
+root = Shader(name: "cell", inputs: {cpu: $cpu}, series: {cores: $cores}, height: 520)
+```
+
+- **Inputs:** each `inputs` key becomes a GLSL function (`cpu()`), each `series` key two functions (`cores(i)`, `cores_len()`). The shader also gets `iResolution`, `iTime`, `iMouse`, `iDrag` (pixels dragged in the box) and `iZoom` (the wheel). `overlay` draws Canvas2D commands over the shader.
+- **Checks:** naga compiles the GLSL before the GPU sees it. A compile error, a missing `@shader` or a GPU refusal becomes a workspace problem with the line in the shader, and the repair round sends it to the model. `sliver check --live` also reports a shader that draws one flat color.
+- **Window:** a visible shader is redrawn about every 16 ms. When frames take more than 150 ms four times in a row, the window stops the animation; a click in the shader starts it again.
+- **Headless:** `sliver render` draws shaders at `iTime` = 2 s (`--time <s>` to change it).
 
 ### What leaves the machine, and what is stored
 
