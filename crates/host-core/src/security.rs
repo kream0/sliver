@@ -98,12 +98,116 @@ pub struct TrustedHostChromeState {
     pub last_frame_ms: f64,
     pub active_portal_grants: usize,
     pub pending_modal: Option<PendingCapabilityModal>,
+    /// Keyboard focus is on the host AI command bar (`command_input`).
+    #[serde(default)]
+    pub command_focused: bool,
+    /// State pointer (`$query`) of the guest `Input` or `CommandBar` that has the keyboard focus.
+    #[serde(default)]
+    pub focused_pointer: Option<String>,
+    /// Last host message shown in the command bar: stream result, error, saved file.
+    #[serde(default)]
+    pub command_status: String,
+    /// AST patches committed by the stream in progress, shown while `stream_active`.
+    #[serde(default)]
+    pub stream_lines: usize,
+    /// Panel where the host asks for the data the workspace needs. Never serialised: it can hold
+    /// a secret being typed.
+    #[serde(skip)]
+    pub setup: SetupPanel,
+    /// The history column: one card per turn (prompt, version, change summary).
+    #[serde(skip)]
+    pub history: HistoryPanel,
+    /// What Enter does, shown at the left of the command bar ("Edit · Pyramid viewer · v3").
+    #[serde(skip)]
+    pub target_label: String,
+}
+
+/// One turn in the history column. The window builds the cards from its version list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HistoryCard {
+    pub version: usize,
+    /// "New", "Edit", "Restore", "Opened".
+    pub mode: String,
+    pub prompt: String,
+    /// What changed against the base version: "+2 ~1 −0 · scene".
+    pub summary: String,
+    /// Model, duration, repairs, base version when it is not the previous one.
+    pub detail: String,
+    /// This version is on screen.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HistoryPanel {
+    pub visible: bool,
+    pub cards: Vec<HistoryCard>,
+    /// Index of the first card shown; the mouse wheel moves it.
+    pub first: usize,
+    /// (version on screen, latest version) when the screen shows an older version.
+    pub viewing_old: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupFieldKind {
+    /// A plain `@input`: its value goes to the workspace state.
+    Text,
+    /// A secret `@input`: kept by the host for one host name, never in the state.
+    Secret,
+    /// A `@source` that reads a local file: the value is a path.
+    File,
+}
+
+/// One value the host asks for in the setup panel.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SetupField {
+    /// `@input` name, or `@source` name for a file.
+    pub key: String,
+    pub kind: SetupFieldKind,
+    pub label: String,
+    pub placeholder: String,
+    /// Shown under the field: the `help` text, and for a secret where it goes.
+    pub note: String,
+    /// What the user typed so far (masked on screen for a secret).
+    pub value: String,
+}
+
+impl std::fmt::Debug for SetupField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.kind == SetupFieldKind::Secret && !self.value.is_empty() {
+            "[REDACTED]"
+        } else {
+            self.value.as_str()
+        };
+        f.debug_struct("SetupField")
+            .field("key", &self.key)
+            .field("kind", &self.kind)
+            .field("value", &value)
+            .finish()
+    }
+}
+
+/// Host-drawn panel listing the values, secrets and files the workspace's sources need, and the
+/// sources that failed.
+#[derive(Debug, Clone, Default)]
+pub struct SetupPanel {
+    pub fields: Vec<SetupField>,
+    /// Failed sources: (source name, message). Each has a Retry button.
+    pub errors: Vec<(String, String)>,
+    pub focused: Option<usize>,
+    /// The user chose "Later": the panel stays closed until the list of needs changes.
+    pub hidden: bool,
+}
+
+impl SetupPanel {
+    pub fn is_visible(&self) -> bool {
+        !self.hidden && (!self.fields.is_empty() || !self.errors.is_empty())
+    }
 }
 
 impl Default for TrustedHostChromeState {
     fn default() -> Self {
         Self {
-            workspace_title: "SLIVER // Native GPU AI-OS".to_string(),
+            workspace_title: "Sliver".to_string(),
             command_input: String::new(),
             active_provider: "Local Snapshot (0 Cloud Calls)".to_string(),
             active_model_tier: "Fast Tier".to_string(),
@@ -114,6 +218,13 @@ impl Default for TrustedHostChromeState {
             last_frame_ms: 0.0,
             active_portal_grants: 0,
             pending_modal: None,
+            command_focused: false,
+            focused_pointer: None,
+            command_status: String::new(),
+            stream_lines: 0,
+            setup: SetupPanel::default(),
+            history: HistoryPanel::default(),
+            target_label: String::new(),
         }
     }
 }
@@ -273,11 +384,13 @@ impl CapabilityBroker {
                 }
             }
             "http.get" => {
-                if self
-                    .allowed_get_domains
-                    .iter()
-                    .any(|d| req.resource.contains(d))
-                {
+                // Compare the parsed host, not a substring: `https://evil.tld/?x=localhost` is not localhost.
+                let host = url_host(&req.resource);
+                if host.is_some_and(|h| {
+                    self.allowed_get_domains
+                        .iter()
+                        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+                }) {
                     CapabilityTier::SilentSafe
                 } else {
                     CapabilityTier::ExplicitUserGate
@@ -543,9 +656,104 @@ impl HostSecretVault {
     }
 }
 
+/// Secrets the user typed for `@input` secrets. Each is bound to one host and sent only in the
+/// headers of requests to that host. They live in memory: never in the state, the workspace file,
+/// the keychain or a model prompt, and they go when the window closes.
+#[derive(Default, Clone)]
+pub struct ScopedSecrets {
+    by_name: BTreeMap<String, (String, String)>,
+}
+
+impl std::fmt::Debug for ScopedSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hosts: Vec<String> = self
+            .by_name
+            .iter()
+            .map(|(name, (host, _))| format!("{name} -> {host}: [REDACTED]"))
+            .collect();
+        f.debug_struct("ScopedSecrets").field("secrets", &hosts).finish()
+    }
+}
+
+impl ScopedSecrets {
+    pub fn set(&mut self, name: &str, host: &str, value: String) {
+        self.by_name
+            .insert(name.to_string(), (host.to_ascii_lowercase(), value));
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    pub fn host_of(&self, name: &str) -> Option<&str> {
+        self.by_name.get(name).map(|(h, _)| h.as_str())
+    }
+
+    /// The secret, only when `host` is the host it was given for.
+    pub fn get_for_host(&self, name: &str, host: &str) -> Option<&str> {
+        self.by_name
+            .get(name)
+            .filter(|(h, _)| h.eq_ignore_ascii_case(host))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Replaces every stored secret value in `text` (error messages shown to the user).
+    pub fn redact(&self, mut text: String) -> String {
+        for (_, value) in self.by_name.values() {
+            if value.len() >= 4 && text.contains(value.as_str()) {
+                text = text.replace(value.as_str(), "[secret]");
+            }
+        }
+        text
+    }
+
+    pub fn clear(&mut self) {
+        self.by_name.clear();
+    }
+}
+
+/// Lowercase host of an `http(s)://` URL, without user info or port. `None` for other strings.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod url_host_tests {
+    use super::*;
+
+    #[test]
+    fn get_allow_list_compares_the_parsed_host() {
+        assert_eq!(url_host("https://API.example.com:8443/x?y=1").as_deref(), Some("api.example.com"));
+        assert_eq!(url_host("https://user@h.io/").as_deref(), Some("h.io"));
+        assert_eq!(url_host("ftp://h.io"), None);
+        let broker = CapabilityBroker::default();
+        let req = |url: &str| CapabilityRequest {
+            capability: "http.get".into(),
+            resource: url.into(),
+            parameters: serde_json::Value::Null,
+            origin: "test".into(),
+        };
+        assert_eq!(broker.classify(&req("http://localhost:3000/a")), CapabilityTier::SilentSafe);
+        assert_eq!(
+            broker.classify(&req("https://evil.tld/?x=localhost")),
+            CapabilityTier::ExplicitUserGate
+        );
+    }
 }

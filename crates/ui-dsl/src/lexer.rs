@@ -323,14 +323,16 @@ pub fn extract_js_dependencies(expr: &str) -> Vec<String> {
         };
 
         if b == b'$' || is_ident_start(b) {
-            let start = if b == b'$' { i + 1 } else { i };
+            let dollar = b == b'$';
+            let start = if dollar { i + 1 } else { i };
             i = start;
             while i < len && is_ident_continue(bytes[i]) {
                 i += 1;
             }
             if !preceded_by_dot && start < i {
                 let ident = &expr[start..i];
-                if !JS_RESERVED.contains(&ident)
+                // `$min` names a workspace value even when `min` is also a JavaScript method.
+                if (dollar || !JS_RESERVED.contains(&ident))
                     && !arrow_params.iter().any(|p| p == ident)
                     && !candidates.iter().any(|c| c == ident)
                 {

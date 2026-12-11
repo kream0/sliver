@@ -137,7 +137,8 @@ impl TwoTierModelRouter {
         };
 
         let provider = self.select_available_provider(vault);
-        let model_id = model_for_provider_and_tier(provider, tier).to_string();
+        let model_id = model_override(provider, tier)
+            .unwrap_or_else(|| model_for_provider_and_tier(provider, tier).to_string());
         let rationale = match tier {
             ModelTier::Fast => format!(
                 "Complexity score {score} (<40): routed to {} Fast Tier for <300ms TTFT",
@@ -192,6 +193,20 @@ fn provider_is_configured(provider: AiProvider, vault: &HostSecretVault) -> bool
     }
 }
 
+/// `SLIVER_DEEPSEEK_FAST_MODEL` / `SLIVER_DEEPSEEK_DEEP_MODEL` (and the same for each
+/// provider) replace the built-in model names, e.g. `deepseek-v4-pro` for the deep tier.
+fn model_override(provider: AiProvider, tier: ModelTier) -> Option<String> {
+    let provider = format!("{provider:?}").to_uppercase();
+    let tier = match tier {
+        ModelTier::Fast => "FAST",
+        ModelTier::Deep => "DEEP",
+    };
+    std::env::var(format!("SLIVER_{provider}_{tier}_MODEL"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn model_for_provider_and_tier(provider: AiProvider, tier: ModelTier) -> &'static str {
     match (provider, tier) {
         (AiProvider::Gemini, ModelTier::Fast) => "gemini-2.5-flash",
@@ -202,8 +217,11 @@ pub fn model_for_provider_and_tier(provider: AiProvider, tier: ModelTier) -> &'s
         (AiProvider::OpenAi, ModelTier::Deep) => "gpt-4.1",
         (AiProvider::Groq, ModelTier::Fast) => "llama-3.3-70b-versatile",
         (AiProvider::Groq, ModelTier::Deep) => "llama-3.3-70b-versatile",
-        (AiProvider::DeepSeek, ModelTier::Fast) => "deepseek-chat",
-        (AiProvider::DeepSeek, ModelTier::Deep) => "deepseek-reasoner",
+        // `deepseek-chat` and `deepseek-reasoner` were retired on 2026-07-24 and now answer as
+        // `deepseek-flash`. The fast tier turns thinking off (see `AiTransport`), the deep tier
+        // keeps it on.
+        (AiProvider::DeepSeek, ModelTier::Fast) => "deepseek-flash",
+        (AiProvider::DeepSeek, ModelTier::Deep) => "deepseek-flash",
         (AiProvider::Xai, ModelTier::Fast) => "grok-3-mini",
         (AiProvider::Xai, ModelTier::Deep) => "grok-3",
         (AiProvider::Ollama, ModelTier::Fast) => "qwen2.5-coder:7b",

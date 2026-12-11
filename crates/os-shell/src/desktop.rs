@@ -1,0 +1,1762 @@
+//! Native desktop window: `winit` + `wgpu` swapchain, HiDPI aware, with mouse and keyboard input,
+//! the host AI command bar, and AI streams that run in the background so the window stays responsive.
+//!
+//! Controls:
+//! - Click a `Button`, `Toggle`, `Checkbox`, `Select` (cycles its options) or a `Tabs` header.
+//! - Click or drag a `Slider`.
+//! - Drag, click or scroll in a `Canvas2D` that declares `on_drag`, `on_click` or `on_wheel`: the
+//!   action receives `{x, y, dx, dy}` (drag), `{x, y}` (click) or `{x, y, delta}` (wheel, trackpad
+//!   pinch included) in the canvas view units. Drags and wheel turns are sent once per frame.
+//! - `@every <ms> = ...` timers run while the window is open, for animations and polling.
+//! - `@source` reads run in the background. The host setup panel asks for missing `@input`
+//!   values, secrets and files (drop a file on the window); Tab moves between its fields, Enter
+//!   connects. Each new host needs one approval in the host modal.
+//! - Click an `Input` or `CommandBar`, then type; Enter or Esc leaves the field.
+//! - `Cmd+K` (or a click on the bar) focuses the host AI command bar. Enter evolves the workspace
+//!   on screen; `Cmd+Enter` asks for a new workspace; Esc leaves the bar.
+//! - `Cmd+Z` / `Cmd+Shift+Z` undo and redo state changes; `Cmd+S` saves the workspace source;
+//!   `Cmd+V` pastes into the focused field; `Cmd+Q` or `Cmd+W` closes the window.
+//! - The capability gate modal takes Approve or Deny clicks; Esc denies.
+
+use crate::SliverRuntime;
+use crate::sources::SourceManager;
+use anyhow::Result;
+use serde_json::Value;
+use sliver_ai_bridge::{AiBridge, AiStreamPacket};
+use sliver_host_core::{SetupFieldKind, UiEvent};
+use crate::history::{History, TurnMode};
+use sliver_renderer::{
+    CanvasView, HOST_COMMAND_BAR_MIN_WIDTH, HitRegion, SliverFrameRenderer, TRUSTED_CHROME_HEIGHT,
+    canvas_handler, capability_modal_buttons, history_button_rect, history_first_for_latest,
+    history_geometry, history_width, host_command_bar_rect, setup_panel_geometry,
+};
+use sliver_ui_dsl::{PropValue, UiNode, WidgetKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{ElementState, KeyEvent, MouseButton, WindowEvent},
+    event::MouseScrollDelta,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{Fullscreen, Window, WindowAttributes, WindowId},
+};
+
+/// Longest error text shown in the command bar; the full error goes to stderr.
+const MAX_STATUS_CHARS: usize = 160;
+/// An automatic repair starts only after this pause in typing.
+const TYPING_PAUSE: Duration = Duration::from_secs(2);
+
+/// Events that the background AI task sends to the window's event loop.
+#[derive(Debug)]
+pub enum DesktopEvent {
+    /// One packet of the AI answer, applied to the host as it arrives.
+    Stream(AiStreamPacket),
+    /// The AI stream ended: `Ok` when the model finished, `Err` with the error text otherwise.
+    StreamDone(std::result::Result<(), String>),
+    /// A `@source` read ended.
+    SourceDone {
+        name: String,
+        fingerprint: String,
+        result: std::result::Result<Value, String>,
+    },
+}
+
+/// A prompt from the user, from its send to the version it makes (after its repair round).
+struct PendingTurn {
+    prompt: String,
+    mode: TurnMode,
+    /// The version the prompt changes (`None` for a new workspace).
+    parent: Option<usize>,
+    /// Index of the version on screen before the prompt, shown again if the turn fails.
+    before: Option<usize>,
+    started: Instant,
+    repairs: u32,
+}
+
+/// A left-button press that started on a `Canvas2D`.
+struct CanvasDrag {
+    hit: HitRegion,
+    /// Last cursor position, in canvas view units.
+    last: (f32, f32),
+    press_screen: (f32, f32),
+    moved: bool,
+    /// Movement not yet sent to the `on_drag` action, in canvas view units.
+    pending: (f32, f32),
+}
+
+/// Native Cross-Platform Desktop / Borderless Fullscreen Kiosk Host (`winit` + `wgpu` Swapchain)
+/// supporting Linux Wayland/X11, Windows Win32+DX12 Shell Launcher, and macOS Metal Kiosk.
+pub struct DesktopKioskWindowApp {
+    pub runtime: SliverRuntime,
+    pub borderless_kiosk: bool,
+    window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    surface_config: Option<wgpu::SurfaceConfiguration>,
+    renderer: Option<SliverFrameRenderer>,
+    /// Cursor position in logical pixels, the unit of the layout and the hit regions.
+    cursor_pos: (f32, f32),
+    modifiers: ModifiersState,
+    /// Slider under a held left button: cursor moves update its value.
+    dragging_slider: Option<HitRegion>,
+    canvas_drag: Option<CanvasDrag>,
+    /// Wheel or pinch movement over a canvas, summed until the next frame: (canvas, x, y, delta).
+    pending_wheel: Option<(HitRegion, f32, f32, f32)>,
+    /// Next run of each `@every` timer, by action name.
+    timer_due: BTreeMap<String, Instant>,
+    /// Timers whose script failed: they stay stopped until the workspace changes.
+    timer_failed: BTreeSet<String>,
+    sources: SourceManager,
+    opened_at: Instant,
+    tokio: tokio::runtime::Handle,
+    /// Present only when `new` ran outside a Tokio runtime; keeps the handle above alive.
+    _owned_tokio: Option<tokio::runtime::Runtime>,
+    proxy: Option<EventLoopProxy<DesktopEvent>>,
+    stream_started: Option<Instant>,
+    stream_route: String,
+    /// Problems sent in the repair round now streaming; `None` for a request from the user.
+    repairing: Option<usize>,
+    /// Sources the model already fixed in this window.
+    source_fixes: std::collections::BTreeSet<String>,
+    /// The repair round on loaded data already ran in this window.
+    data_repair_done: bool,
+    /// The stream running was asked in the command bar (its text is cleared when it ends).
+    bar_prompt_pending: bool,
+    /// Sources refused by their API whose repair waits (a stream runs, or the user types).
+    source_repairs_waiting: std::collections::BTreeSet<String>,
+    /// Data arrived and the repair round on it waits for the same reasons.
+    data_repair_waiting: bool,
+    /// The last key press, so an automatic repair waits for a pause in typing.
+    last_key: Option<Instant>,
+    /// Prompt sent to the AI as soon as the window exists (`sliver gui --prompt`).
+    initial_prompt: Option<String>,
+    /// One version per turn; the history column shows it.
+    history: History,
+    /// Wheel movement over the history column not yet turned into a card step.
+    history_wheel: f32,
+    /// The user closed the history column: it no longer opens by itself.
+    history_closed: bool,
+    /// The prompt in progress, recorded as a version when its stream (and repair) ends.
+    turn: Option<PendingTurn>,
+    /// The bar holds a prompt taken from a "New" card: Enter starts a new workspace.
+    next_new: bool,
+}
+
+impl DesktopKioskWindowApp {
+    pub fn new(runtime: SliverRuntime, borderless_kiosk: bool) -> Self {
+        // AI streams run as Tokio tasks. Inside `#[tokio::main]` they use its worker threads,
+        // which keep running while winit holds the main thread.
+        let (tokio, owned) = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => (handle, None),
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("SLIVER desktop: cannot build the Tokio runtime for AI streams");
+                (rt.handle().clone(), Some(rt))
+            }
+        };
+        Self {
+            runtime,
+            borderless_kiosk,
+            window: None,
+            surface: None,
+            surface_config: None,
+            renderer: None,
+            cursor_pos: (0.0, 0.0),
+            modifiers: ModifiersState::empty(),
+            dragging_slider: None,
+            canvas_drag: None,
+            pending_wheel: None,
+            timer_due: BTreeMap::new(),
+            timer_failed: BTreeSet::new(),
+            sources: SourceManager::default(),
+            opened_at: Instant::now(),
+            tokio,
+            _owned_tokio: owned,
+            proxy: None,
+            stream_started: None,
+            stream_route: String::new(),
+            repairing: None,
+            source_fixes: Default::default(),
+            data_repair_done: false,
+            bar_prompt_pending: false,
+            source_repairs_waiting: Default::default(),
+            data_repair_waiting: false,
+            last_key: None,
+            initial_prompt: None,
+            history: History::new(),
+            history_wheel: 0.0,
+            history_closed: false,
+            turn: None,
+            next_new: false,
+        }
+    }
+
+    /// Opens the window on a saved history (`sliver gui session.json`): the version that was on
+    /// screen is loaded, and new turns are added to the same file.
+    pub fn with_history(mut self, history: Option<History>) -> Self {
+        if let Some(h) = history {
+            if let Some(v) = h.current().or_else(|| h.latest()).cloned() {
+                self.runtime.load_openui_document(&v.state);
+                self.runtime.host.chrome.workspace_title = v.title.clone();
+            }
+            self.history = h;
+            if self.history.current.is_none() && !self.history.versions.is_empty() {
+                self.history.current = Some(self.history.versions.len() - 1);
+            }
+        }
+        self
+    }
+
+    /// Sends `prompt` to the AI when the window opens, so the lines appear as they stream.
+    pub fn with_initial_prompt(mut self, prompt: Option<String>) -> Self {
+        self.initial_prompt = prompt.filter(|p| !p.trim().is_empty());
+        self
+    }
+
+    /// Opens the window and blocks until it closes. winit needs the main thread on macOS.
+    pub fn run(mut self) -> Result<()> {
+        let event_loop = EventLoop::<DesktopEvent>::with_user_event().build()?;
+        self.proxy = Some(event_loop.create_proxy());
+        event_loop.run_app(&mut self)?;
+        Ok(())
+    }
+
+    fn request_redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn scale_factor(&self) -> f64 {
+        self.window.as_ref().map_or(1.0, |w| w.scale_factor())
+    }
+
+    /// Viewport in logical pixels, as the layout sees it.
+    fn logical_viewport(&self) -> (f32, f32) {
+        let scale = self.scale_factor() as f32;
+        self.surface_config.as_ref().map_or((0.0, 0.0), |c| {
+            (c.width as f32 / scale, c.height as f32 / scale)
+        })
+    }
+
+    /// Runs one local UI event through the runtime. An error goes to the command bar status.
+    fn dispatch(&mut self, event: UiEvent) {
+        if let Err(e) = pollster::block_on(self.runtime.dispatch_event(event)) {
+            eprintln!("SLIVER desktop: event failed: {e:#}");
+            self.set_status(format!("Action error: {e}"));
+        }
+        self.request_redraw();
+    }
+
+    fn set_status(&mut self, text: String) {
+        let mut status: String = text.chars().take(MAX_STATUS_CHARS).collect();
+        if status.len() < text.len() {
+            status.push('…');
+        }
+        self.runtime.host.chrome.command_status = status.replace('\n', " ");
+    }
+
+    fn unfocus(&mut self) {
+        let chrome = &mut self.runtime.host.chrome;
+        chrome.command_focused = false;
+        chrome.focused_pointer = None;
+        chrome.setup.focused = None;
+    }
+
+    /// The user answered the host modal: the broker records it, and a source waiting for that
+    /// host starts or fails.
+    fn decide_gate(&mut self, request_id: u64, approved: bool) {
+        self.dispatch(UiEvent::CapabilityGateDecision {
+            request_id,
+            approved,
+        });
+        self.sources.on_gate_decision(request_id, approved);
+        self.request_redraw();
+    }
+
+    // ---------------------------------------------------------- setup panel
+
+    /// A click in the setup panel. Returns false when the click is outside it.
+    fn on_setup_click(&mut self, cx: f32, cy: f32) -> bool {
+        let setup = &self.runtime.host.chrome.setup;
+        if !setup.is_visible() {
+            return false;
+        }
+        let (vw, vh) = self.logical_viewport();
+        let vw = vw - history_width(&self.runtime.host.chrome.history, vw);
+        let g = setup_panel_geometry(vw, vh, setup.fields.len(), setup.errors.len());
+        if !g.panel.contains(cx, cy) {
+            return false;
+        }
+        if let Some(i) = g.fields.iter().position(|b| b.contains(cx, cy)) {
+            self.unfocus();
+            self.runtime.host.chrome.setup.focused = Some(i);
+        } else if let Some(i) = g.retry.iter().position(|b| b.contains(cx, cy)) {
+            if let Some((name, _)) = self.runtime.host.chrome.setup.errors.get(i).cloned() {
+                self.sources.retry(&name);
+                self.set_status(format!("Retrying {name}…"));
+            }
+        } else if !setup.fields.is_empty() && g.connect.contains(cx, cy) {
+            self.submit_setup();
+        } else if !setup.fields.is_empty() && g.later.contains(cx, cy) {
+            self.sources.hide_panel(&mut self.runtime);
+        }
+        self.request_redraw();
+        true
+    }
+
+    /// Stores what the user typed in the setup panel: plain values in the state, secrets in the
+    /// host's scoped store, files in the source manager.
+    fn submit_setup(&mut self) {
+        let fields = std::mem::take(&mut self.runtime.host.chrome.setup.fields);
+        let mut values = serde_json::Map::new();
+        let mut kept = Vec::new();
+        for mut field in fields {
+            let value = field.value.trim().to_string();
+            if value.is_empty() {
+                kept.push(field);
+                continue;
+            }
+            match field.kind {
+                SetupFieldKind::Text => {
+                    values.insert(field.key.clone(), Value::String(value));
+                }
+                SetupFieldKind::Secret => match self.sources.secret_host(&field.key).map(str::to_string) {
+                    Some(host) if !host.is_empty() => {
+                        self.runtime.host.source_secrets.set(&field.key, &host, value);
+                    }
+                    _ => {
+                        self.set_status(format!("No host is known for the secret {}", field.key));
+                        field.value.clear();
+                        kept.push(field);
+                    }
+                },
+                SetupFieldKind::File => {
+                    let path = expand_home(&value);
+                    if path.is_file() {
+                        self.sources.set_file(&field.key, path);
+                    } else {
+                        self.set_status(format!("No file at {}", path.display()));
+                        kept.push(field);
+                    }
+                }
+            }
+        }
+        let setup = &mut self.runtime.host.chrome.setup;
+        setup.fields = kept;
+        setup.focused = None;
+        self.runtime.set_host_values(values);
+        self.request_redraw();
+    }
+
+    /// A file dropped on the window goes to the focused file field, or to the first one.
+    fn on_file_dropped(&mut self, path: PathBuf) {
+        let setup = &self.runtime.host.chrome.setup;
+        let target = setup
+            .focused
+            .and_then(|i| setup.fields.get(i))
+            .filter(|f| f.kind == SetupFieldKind::File)
+            .or_else(|| setup.fields.iter().find(|f| f.kind == SetupFieldKind::File))
+            .map(|f| f.key.clone());
+        match target {
+            Some(name) => {
+                self.set_status(format!("Reading {} for {name}", path.display()));
+                self.sources.set_file(&name, path);
+                self.runtime.host.chrome.setup.focused = None;
+            }
+            None => self.set_status("This workspace does not ask for a file".to_string()),
+        }
+        self.request_redraw();
+    }
+
+    /// Plans the sources, starts the reads that are ready, and returns when to look again.
+    fn run_sources(&mut self) -> Option<Instant> {
+        if self.runtime.host.chrome.stream_active || self.window.is_none() {
+            return None;
+        }
+        let (starts, next) = self.sources.tick(&mut self.runtime, Instant::now());
+        if !starts.is_empty() {
+            self.request_redraw();
+        }
+        for (name, fingerprint, read) in starts {
+            let Some(proxy) = self.proxy.clone() else { break };
+            println!("SLIVER sources: reading {name}: {read:?}");
+            self.tokio.spawn(async move {
+                let result = sliver_ai_bridge::sources::read_source(read).await;
+                let _ = proxy.send_event(DesktopEvent::SourceDone {
+                    name,
+                    fingerprint,
+                    result,
+                });
+            });
+        }
+        next
+    }
+
+    /// An automatic repair waits while the user types (it takes the keyboard focus) and while
+    /// the command bar holds a prompt the user has not sent yet.
+    fn user_is_typing(&self) -> bool {
+        let chrome = &self.runtime.host.chrome;
+        let recent_key = self.last_key.is_some_and(|t| t.elapsed() < TYPING_PAUSE);
+        recent_key || (chrome.command_focused && !chrome.command_input.trim().is_empty())
+    }
+
+    /// Starts the repairs that waited, when nothing blocks them any more. Returns when to look
+    /// again while one still waits for a pause in typing.
+    fn run_waiting_repairs(&mut self) -> Option<Instant> {
+        if self.source_repairs_waiting.is_empty() && !self.data_repair_waiting {
+            return None;
+        }
+        if self.user_is_typing() || self.runtime.host.chrome.stream_active || self.repairing.is_some() {
+            // A stream end or a key press wakes the loop; a typing pause needs a timed look.
+            return Some(Instant::now() + Duration::from_millis(500));
+        }
+        let waiting: Vec<String> = self.source_repairs_waiting.iter().cloned().collect();
+        for name in waiting {
+            if self.repair_source(&name) {
+                return None;
+            }
+        }
+        if self.data_repair_waiting {
+            self.repair_with_data();
+        }
+        None
+    }
+
+    /// The data arrived and parts of the interface fail on it (a column the model guessed wrong,
+    /// a Date kept in the state): one repair round per window, without the data itself.
+    fn repair_with_data(&mut self) {
+        if self.data_repair_done || self.history.viewing_old().is_some() {
+            self.data_repair_waiting = false;
+            return;
+        }
+        if self.user_is_typing() || self.runtime.host.chrome.stream_active || self.repairing.is_some() {
+            self.data_repair_waiting = true;
+            return;
+        }
+        // A later read ends the wait for the other sources.
+        self.data_repair_waiting = false;
+        if !self.runtime.sources_settled() {
+            return;
+        }
+        let problems = self.runtime.data_problems();
+        if problems.is_empty() {
+            return;
+        }
+        self.data_repair_done = true;
+        for p in &problems {
+            println!("SLIVER desktop: data problem: {p}");
+        }
+        self.repairing = Some(problems.len());
+        self.set_status(format!(
+            "The data arrived but {} part(s) of the interface fail on it: the AI fixes them…",
+            problems.len()
+        ));
+        self.start_stream(crate::repair_prompt(&problems), true);
+    }
+
+    /// The API refused a request the workspace built: the model fixes the source once per window.
+    /// Returns true when a repair stream started.
+    fn repair_source(&mut self, name: &str) -> bool {
+        // An older version on screen is for viewing: no automatic call to the AI.
+        if self.history.viewing_old().is_some() {
+            self.source_repairs_waiting.remove(name);
+            return false;
+        }
+        if self.runtime.host.chrome.stream_active || self.user_is_typing() || self.repairing.is_some() {
+            self.source_repairs_waiting.insert(name.to_string());
+            return false;
+        }
+        self.source_repairs_waiting.remove(name);
+        // Once per source, and three times per window at most (a repair can rename a source).
+        if self.source_fixes.len() >= 3 || !self.source_fixes.insert(name.to_string()) {
+            return false;
+        }
+        let problems: Vec<String> = self
+            .runtime
+            .source_problems()
+            .into_iter()
+            .filter(|p| p.starts_with(&format!("`@source {name}`")))
+            .collect();
+        if problems.is_empty() {
+            self.source_fixes.remove(name);
+            return false;
+        }
+        for p in &problems {
+            println!("SLIVER desktop: source problem: {p}");
+        }
+        self.repairing = Some(problems.len());
+        self.set_status(format!("The API refused the request of {name}: the AI fixes it…"));
+        self.start_stream(crate::repair_prompt(&problems), true);
+        true
+    }
+
+    fn node_of(&self, hit: &HitRegion) -> Option<&UiNode> {
+        self.runtime.host.arena().nodes.get(hit.node_id)
+    }
+
+    fn state_text(&self, pointer: &str) -> String {
+        match self.runtime.host.state.get(pointer) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    // ---------------------------------------------------------------- mouse
+
+    fn on_left_press(&mut self) {
+        let (cx, cy) = self.cursor_pos;
+        let (vw, vh) = self.logical_viewport();
+
+        // The capability gate modal blocks everything else until the user decides.
+        if let Some(request_id) = self
+            .runtime
+            .host
+            .chrome
+            .pending_modal
+            .as_ref()
+            .map(|m| m.request_id)
+        {
+            let (deny, approve) = capability_modal_buttons(vw, vh);
+            if deny.contains(cx, cy) || approve.contains(cx, cy) {
+                self.decide_gate(request_id, approve.contains(cx, cy));
+            }
+            return;
+        }
+
+        let bar = host_command_bar_rect(vw);
+        if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && bar.contains(cx, cy) {
+            self.focus_command_bar();
+            return;
+        }
+        if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && history_button_rect(vw).contains(cx, cy) {
+            self.toggle_history();
+            return;
+        }
+        if self.on_history_click(cx, cy) {
+            return;
+        }
+
+        if cy < TRUSTED_CHROME_HEIGHT {
+            self.unfocus();
+            self.request_redraw();
+            return;
+        }
+
+        if self.on_setup_click(cx, cy) {
+            return;
+        }
+
+        let hit = self.renderer.as_ref().and_then(|r| {
+            r.layout
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|h| h.rect.contains(cx, cy))
+                .cloned()
+        });
+        let Some(hit) = hit else {
+            self.unfocus();
+            self.request_redraw();
+            return;
+        };
+
+        if !matches!(hit.kind, WidgetKind::Input | WidgetKind::CommandBar) {
+            self.unfocus();
+        }
+
+        match hit.kind {
+            WidgetKind::Input | WidgetKind::CommandBar => {
+                let chrome = &mut self.runtime.host.chrome;
+                chrome.command_focused = false;
+                chrome.focused_pointer = hit.bound_pointer.clone();
+                self.request_redraw();
+            }
+            WidgetKind::Toggle | WidgetKind::Checkbox => {
+                if let Some(pointer) = hit.bound_pointer.clone() {
+                    self.dispatch(UiEvent::ToggleFlipped { pointer });
+                }
+            }
+            WidgetKind::Slider => {
+                self.apply_slider(&hit, cx);
+                self.dragging_slider = Some(hit);
+            }
+            WidgetKind::Button => {
+                if let Some(action_name) = hit.action_name.clone() {
+                    self.dispatch(UiEvent::ActionInvoked {
+                        action_name,
+                        args: serde_json::json!({}),
+                    });
+                }
+            }
+            WidgetKind::Select => self.cycle_select(&hit),
+            WidgetKind::Tabs => self.select_tab(&hit, cx, cy),
+            WidgetKind::List => self.select_list_item(&hit, cy),
+            WidgetKind::Canvas2D => {
+                let last = self.canvas_point(&hit, cx, cy);
+                self.canvas_drag = Some(CanvasDrag {
+                    hit,
+                    last,
+                    press_screen: (cx, cy),
+                    moved: false,
+                    pending: (0.0, 0.0),
+                });
+            }
+            _ => self.request_redraw(),
+        }
+    }
+
+    /// Cursor position in the view units of the canvas under `hit`.
+    fn canvas_point(&self, hit: &HitRegion, cx: f32, cy: f32) -> (f32, f32) {
+        self.node_of(hit).map_or((cx - hit.rect.x, cy - hit.rect.y), |node| {
+            CanvasView::for_node(node, &self.runtime.host.state, hit.rect).to_view(cx, cy)
+        })
+    }
+
+    fn canvas_action(&self, hit: &HitRegion, event: &str) -> Option<String> {
+        self.node_of(hit).and_then(|n| canvas_handler(n, event))
+    }
+
+    fn on_canvas_cursor_moved(&mut self) {
+        let (cx, cy) = self.cursor_pos;
+        let Some(hit) = self.canvas_drag.as_ref().map(|d| d.hit.clone()) else {
+            return;
+        };
+        let p = self.canvas_point(&hit, cx, cy);
+        if let Some(drag) = self.canvas_drag.as_mut() {
+            drag.pending.0 += p.0 - drag.last.0;
+            drag.pending.1 += p.1 - drag.last.1;
+            drag.last = p;
+            let (px, py) = drag.press_screen;
+            if (cx - px).abs() + (cy - py).abs() > 3.0 {
+                drag.moved = true;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn on_left_release(&mut self) {
+        self.dragging_slider = None;
+        self.flush_canvas_input();
+        let Some(drag) = self.canvas_drag.take() else {
+            return;
+        };
+        if drag.moved {
+            return;
+        }
+        if let Some(action_name) = self.canvas_action(&drag.hit, "click") {
+            let (x, y) = drag.last;
+            self.dispatch(UiEvent::ActionInvoked {
+                action_name,
+                args: serde_json::json!({ "x": x, "y": y }),
+            });
+        }
+    }
+
+    /// Wheel and pinch over a canvas with an `on_wheel` action. `delta` > 0 means zoom in.
+    fn on_canvas_wheel(&mut self, delta: f32) {
+        let (cx, cy) = self.cursor_pos;
+        let hit = self.renderer.as_ref().and_then(|r| {
+            r.layout
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|h| h.kind == WidgetKind::Canvas2D && h.rect.contains(cx, cy))
+                .cloned()
+        });
+        let Some(hit) = hit else {
+            return;
+        };
+        if self.canvas_action(&hit, "wheel").is_none() {
+            return;
+        }
+        let (x, y) = self.canvas_point(&hit, cx, cy);
+        let sum = self.pending_wheel.take().map_or(0.0, |w| w.3) + delta;
+        self.pending_wheel = Some((hit, x, y, sum));
+        self.request_redraw();
+    }
+
+    /// Sends the drag and wheel movement gathered since the last frame, as one action call each.
+    fn flush_canvas_input(&mut self) {
+        let drag = self.canvas_drag.as_mut().and_then(|d| {
+            let (dx, dy) = std::mem::take(&mut d.pending);
+            (dx != 0.0 || dy != 0.0).then(|| (d.hit.clone(), d.last, dx, dy))
+        });
+        if let Some((hit, (x, y), dx, dy)) = drag {
+            if let Some(name) = self.canvas_action(&hit, "drag") {
+                let args = serde_json::json!({ "x": x, "y": y, "dx": dx, "dy": dy });
+                self.run_transient(&name, &args);
+            }
+        }
+        if let Some((hit, x, y, delta)) = self.pending_wheel.take() {
+            if let Some(name) = self.canvas_action(&hit, "wheel") {
+                let args = serde_json::json!({ "x": x, "y": y, "delta": delta });
+                self.run_transient(&name, &args);
+            }
+        }
+    }
+
+    /// Runs a drag, wheel or timer action without an undo step; an error goes to the status line.
+    fn run_transient(&mut self, name: &str, args: &Value) -> bool {
+        match self.runtime.run_transient_action(name, args) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("SLIVER desktop: action {name} failed: {e:#}");
+                self.set_status(format!("Action {name} failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Runs the `@every` timers that are due and returns when the next one is.
+    fn run_due_timers(&mut self) -> Option<Instant> {
+        let timers = self.runtime.host.arena().timers.clone();
+        self.timer_due.retain(|name, _| timers.contains_key(name));
+        if timers.is_empty() || self.window.is_none() || self.runtime.host.chrome.pending_modal.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut fired = false;
+        let mut next: Option<Instant> = None;
+        for (name, &ms) in &timers {
+            if self.timer_failed.contains(name) {
+                continue;
+            }
+            let period = Duration::from_millis(ms);
+            // A new timer runs at once: a clock shows the time from the first frame, not 1970.
+            let due = *self.timer_due.entry(name.clone()).or_insert(now);
+            let due = if due <= now {
+                let args = serde_json::json!({
+                    "dt": ms as f64 / 1000.0,
+                    "t": self.opened_at.elapsed().as_secs_f64(),
+                });
+                if !self.run_transient(name, &args) {
+                    self.timer_failed.insert(name.clone());
+                    continue;
+                }
+                fired = true;
+                // Skip the missed runs after a stall instead of running them back to back.
+                let after = (due + period).max(now + period / 2);
+                self.timer_due.insert(name.clone(), after);
+                after
+            } else {
+                due
+            };
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
+        if fired {
+            self.request_redraw();
+        }
+        next
+    }
+
+    /// Runs the `on_select` action of a `List` with the clicked item, using the row geometry the
+    /// scene draws (first row at `y + 8`, rows 28 px high).
+    fn select_list_item(&mut self, hit: &HitRegion, cy: f32) {
+        let Some(action_name) = hit.action_name.clone() else {
+            return;
+        };
+        let rel = cy - hit.rect.y - 8.0;
+        if rel < 0.0 {
+            return;
+        }
+        let index = (rel / 28.0).floor() as usize;
+        let item = self
+            .node_of(hit)
+            .and_then(|n| n.args.first())
+            .map(|p| self.runtime.host.state.resolve_prop(p))
+            .and_then(|items| items.as_array().and_then(|a| a.get(index)).cloned());
+        if let Some(item) = item {
+            self.dispatch(UiEvent::ActionInvoked {
+                action_name,
+                args: item,
+            });
+        }
+    }
+
+    /// Sets the slider value from the cursor x, with the track geometry and range the scene draws.
+    fn apply_slider(&mut self, hit: &HitRegion, cx: f32) {
+        let Some(pointer) = hit.bound_pointer.clone() else {
+            return;
+        };
+        let Some(node) = self.node_of(hit) else {
+            return;
+        };
+        let value = slider_value_at(node, hit, cx);
+        self.dispatch(UiEvent::SliderChanged { pointer, value });
+    }
+
+    /// A click on a `Select` moves to its next option, and wraps after the last one.
+    fn cycle_select(&mut self, hit: &HitRegion) {
+        let Some(pointer) = hit.bound_pointer.clone() else {
+            return;
+        };
+        // Options may be a literal list or a `$pointer` to one (`options: $filters`).
+        let options: Vec<String> = match self
+            .node_of(hit)
+            .and_then(|n| n.args.get(1))
+            .map(|p| self.runtime.host.state.resolve_prop(p))
+        {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if options.is_empty() {
+            return;
+        }
+        let current = self.state_text(&pointer);
+        let next = options
+            .iter()
+            .position(|o| *o == current)
+            .map_or(0, |i| (i + 1) % options.len());
+        self.dispatch(UiEvent::SelectChanged {
+            pointer,
+            selected: options[next].clone(),
+        });
+    }
+
+    /// A click in the tab header row selects the tab under the cursor, as the scene lays them out.
+    fn select_tab(&mut self, hit: &HitRegion, cx: f32, cy: f32) {
+        if cy > hit.rect.y + 34.0 {
+            return;
+        }
+        let Some(node) = self.node_of(hit) else {
+            return;
+        };
+        let labels = match node.args.first() {
+            Some(PropValue::List(labels)) if !labels.is_empty() => labels.clone(),
+            _ => return,
+        };
+        let tab_w = (hit.rect.width - 8.0) / labels.len() as f32;
+        let index = (((cx - hit.rect.x - 4.0) / tab_w).floor().max(0.0) as usize).min(labels.len() - 1);
+        let Some(pointer) = node
+            .named_or_arg("active", 2)
+            .and_then(PropValue::as_state_pointer)
+            .map(str::to_string)
+        else {
+            // Without an `active: $ptr` binding the tab bar has no state to change.
+            return;
+        };
+        // Keep the type the state already uses: a label stays a label, an index stays an index.
+        if matches!(self.runtime.host.state.get(&pointer), Some(Value::String(_))) {
+            let label = self.runtime.host.state.resolve_text(&labels[index]);
+            self.dispatch(UiEvent::SelectChanged {
+                pointer,
+                selected: label,
+            });
+        } else {
+            self.dispatch(UiEvent::TabSelected {
+                node_id: Some(hit.node_id),
+                tab_index: index,
+                pointer: Some(pointer),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------- keyboard
+
+    fn focus_command_bar(&mut self) {
+        let chrome = &mut self.runtime.host.chrome;
+        chrome.focused_pointer = None;
+        chrome.setup.focused = None;
+        chrome.command_focused = true;
+        self.request_redraw();
+    }
+
+    fn on_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        self.last_key = Some(Instant::now());
+        let command = self.modifiers.super_key() || self.modifiers.control_key();
+        let shift = self.modifiers.shift_key();
+
+        if command {
+            if let Key::Character(c) = &event.logical_key {
+                match c.to_lowercase().as_str() {
+                    "k" => self.focus_command_bar(),
+                    "q" | "w" => {
+                        println!("SLIVER desktop: closed with Cmd+{}", c.to_uppercase());
+                        event_loop.exit();
+                    }
+                    "s" => self.save_workspace(),
+                    "v" => {
+                        if let Some(text) = clipboard_text() {
+                            self.insert_text(&text);
+                        }
+                    }
+                    "z" if !self.text_focused() => {
+                        self.dispatch(if shift { UiEvent::Redo } else { UiEvent::Undo });
+                    }
+                    // Versions: previous, next, and the history column.
+                    "[" => self.step_version(-1),
+                    "]" => self.step_version(1),
+                    "y" => self.toggle_history(),
+                    _ => {}
+                }
+                return;
+            }
+            // Cmd+Option+Left/Right: the same as Cmd+[ and Cmd+], for keyboards without brackets.
+            if self.modifiers.alt_key() {
+                match &event.logical_key {
+                    Key::Named(NamedKey::ArrowLeft) => return self.step_version(-1),
+                    Key::Named(NamedKey::ArrowRight) => return self.step_version(1),
+                    _ => {}
+                }
+            }
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                if let Some(request_id) = self
+                    .runtime
+                    .host
+                    .chrome
+                    .pending_modal
+                    .as_ref()
+                    .map(|m| m.request_id)
+                {
+                    self.decide_gate(request_id, false);
+                } else {
+                    if std::mem::take(&mut self.next_new) {
+                        self.refresh_target_label();
+                    }
+                    self.unfocus();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                if self.runtime.host.chrome.setup.focused.is_some() {
+                    self.submit_setup();
+                } else if self.runtime.host.chrome.command_focused {
+                    // Enter evolves the workspace on screen; Cmd+Enter starts a new one.
+                    self.submit_prompt(!command);
+                } else {
+                    self.unfocus();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                let setup = &mut self.runtime.host.chrome.setup;
+                match setup.focused {
+                    Some(i) if !setup.fields.is_empty() => {
+                        let n = setup.fields.len();
+                        setup.focused = Some(if shift { (i + n - 1) % n } else { (i + 1) % n });
+                    }
+                    _ => self.unfocus(),
+                }
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::Backspace) => self.delete_backward(command),
+            _ => {
+                if !command {
+                    if let Some(text) = event.text.as_ref() {
+                        self.insert_text(text);
+                    }
+                }
+            }
+        }
+    }
+
+    fn text_focused(&self) -> bool {
+        let chrome = &self.runtime.host.chrome;
+        chrome.command_focused || chrome.focused_pointer.is_some() || chrome.setup.focused.is_some()
+    }
+
+    /// Types `text` into the focused field; control characters are dropped, line breaks become spaces.
+    fn insert_text(&mut self, text: &str) {
+        let clean: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        let setup = &mut self.runtime.host.chrome.setup;
+        if let Some(field) = setup.focused.and_then(|i| setup.fields.get_mut(i)) {
+            field.value.push_str(&clean);
+            self.request_redraw();
+            return;
+        }
+        if self.runtime.host.chrome.command_focused {
+            if !self.runtime.host.chrome.stream_active {
+                self.runtime.host.chrome.command_input.push_str(&clean);
+                self.request_redraw();
+            }
+        } else if let Some(pointer) = self.runtime.host.chrome.focused_pointer.clone() {
+            let mut value = self.state_text(&pointer);
+            value.push_str(&clean);
+            self.dispatch(UiEvent::InputChanged { pointer, value });
+        }
+    }
+
+    /// Backspace removes one character; with Cmd it clears the field.
+    fn delete_backward(&mut self, whole: bool) {
+        let setup = &mut self.runtime.host.chrome.setup;
+        if let Some(field) = setup.focused.and_then(|i| setup.fields.get_mut(i)) {
+            if whole {
+                field.value.clear();
+            } else {
+                field.value.pop();
+            }
+            self.request_redraw();
+            return;
+        }
+        if self.runtime.host.chrome.command_focused {
+            let input = &mut self.runtime.host.chrome.command_input;
+            if whole {
+                input.clear();
+            } else {
+                input.pop();
+            }
+            self.request_redraw();
+        } else if let Some(pointer) = self.runtime.host.chrome.focused_pointer.clone() {
+            let mut value = self.state_text(&pointer);
+            if whole {
+                value.clear();
+            } else {
+                value.pop();
+            }
+            self.dispatch(UiEvent::InputChanged { pointer, value });
+        }
+    }
+
+    // ------------------------------------------------------------ AI stream
+
+    /// Sends the command bar text to the model in a background task. With `evolve`, the model
+    /// receives the workspace on screen and changes it; otherwise it starts a new workspace.
+    fn submit_prompt(&mut self, evolve: bool) {
+        if self.runtime.host.chrome.stream_active {
+            return;
+        }
+        let prompt = self.runtime.host.chrome.command_input.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        // A prompt taken from a "New" card starts a new workspace, as Cmd+Enter does.
+        let force_new = std::mem::take(&mut self.next_new);
+        let evolve = evolve && !force_new && self.runtime.host.arena().root.is_some();
+        self.repairing = None;
+        self.bar_prompt_pending = true;
+        self.turn = Some(PendingTurn {
+            prompt: prompt.clone(),
+            mode: if evolve { TurnMode::Edit } else { TurnMode::New },
+            parent: if evolve { self.history.current().map(|v| v.n) } else { None },
+            before: self.history.current,
+            started: Instant::now(),
+            repairs: 0,
+        });
+        self.start_stream(prompt, evolve);
+    }
+
+    fn start_stream(&mut self, prompt: String, evolve: bool) {
+        let Some(proxy) = self.proxy.clone() else {
+            return;
+        };
+
+        if !evolve {
+            // An empty document drops the current tree, so the router sees no workspace to evolve.
+            self.runtime.host.state = sliver_host_core::ReactiveStateStore::new();
+            self.runtime.load_openui_document("");
+            self.history.detach();
+            self.refresh_history();
+        }
+
+        self.unfocus();
+        let chrome = &mut self.runtime.host.chrome;
+        chrome.stream_lines = 0;
+        chrome.command_status.clear();
+
+        let job = self
+            .runtime
+            .ai
+            .prepare_stream(&mut self.runtime.host, &prompt, false);
+        self.stream_route = format!("{} :: {}", job.route.provider.name(), job.route.model_id);
+        self.stream_started = Some(Instant::now());
+        match self.repairing {
+            Some(n) => println!("SLIVER desktop: repair round for {n} problem(s) with {}", self.stream_route),
+            None => println!("SLIVER desktop: streaming \"{prompt}\" with {}", self.stream_route),
+        }
+
+        self.tokio.spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
+            // The producer and the forwarder run together, so the bounded channel never stalls.
+            // When the window closes, `send_event` fails, `rx` drops, and the producer stops.
+            let forward = async {
+                while let Some(pkt) = rx.recv().await {
+                    if proxy.send_event(DesktopEvent::Stream(pkt)).is_err() {
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(job.run(tx), forward);
+            let _ = proxy.send_event(DesktopEvent::StreamDone(
+                result.map_err(|e| format!("{e:#}")),
+            ));
+        });
+        self.request_redraw();
+    }
+
+    fn on_stream_packet(&mut self, pkt: AiStreamPacket) {
+        let committed = AiBridge::apply_stream_packet(&mut self.runtime.host, pkt);
+        // `Finished` clears `stream_active`; the bar keeps the progress until `StreamDone`.
+        self.runtime.host.chrome.stream_active = true;
+        if committed > 0 {
+            self.runtime.host.chrome.stream_lines += committed;
+            self.runtime.sandbox.evaluate_all_computes(&mut self.runtime.host);
+            self.request_redraw();
+        }
+    }
+
+    fn on_stream_done(&mut self, result: std::result::Result<(), String>) {
+        let tail = self.runtime.host.finalize_stream().len();
+        self.runtime.host.chrome.stream_lines += tail;
+        self.runtime.heal_state_lines();
+        self.runtime.sandbox.evaluate_all_computes(&mut self.runtime.host);
+        self.runtime.host.chrome.stream_active = false;
+        self.timer_failed.clear();
+        self.timer_due.clear();
+        self.sources.reset_runs();
+
+        let lines = self.runtime.host.chrome.stream_lines;
+        let secs = self
+            .stream_started
+            .take()
+            .map_or(0.0, |t| t.elapsed().as_secs_f64());
+        match result {
+            Ok(()) if lines > 0 && self.repairing.is_none() && !self.runtime.workspace_problems().is_empty() => {
+                // One repair round: the model gets the problems the host found, never state values.
+                let problems = self.runtime.workspace_problems();
+                for p in &problems {
+                    println!("SLIVER desktop: problem: {p}");
+                }
+                self.repairing = Some(problems.len());
+                if let Some(turn) = &mut self.turn {
+                    turn.repairs += 1;
+                }
+                self.set_status(format!("Fixing {} problem(s) found in the generated interface…", problems.len()));
+                self.start_stream(crate::repair_prompt(&problems), true);
+                return;
+            }
+            Ok(()) if lines > 0 || self.repairing.is_some() => {
+                println!("SLIVER desktop: {lines} lines in {secs:.1} s with {}", self.stream_route);
+                if let Some(sent) = self.repairing.take() {
+                    let left = self.runtime.workspace_problems();
+                    for p in &left {
+                        println!("SLIVER desktop: problem left: {p}");
+                    }
+                    println!("SLIVER desktop: repair round: {sent} sent, {} left", left.len());
+                }
+                // Every generation is kept: the file holds the latest version of the workspace.
+                let saved = match self.runtime.save_workspace() {
+                    Ok(path) => {
+                        println!("SLIVER desktop: saved {}", path.display());
+                        format!(" · saved to {}", path.display())
+                    }
+                    Err(e) => format!(" · save failed: {e}"),
+                };
+                self.set_status(format!(
+                    "Done: {lines} lines in {secs:.1} s with {}{saved}",
+                    self.stream_route
+                ));
+                // Only a prompt typed in the bar is used up; an automatic repair leaves the bar alone.
+                if std::mem::take(&mut self.bar_prompt_pending) {
+                    self.runtime.host.chrome.command_input.clear();
+                }
+                self.record_turn_end();
+            }
+            Ok(()) => {
+                self.bar_prompt_pending = false;
+                self.set_status(format!(
+                    "The model answered without OpenUI lines ({})",
+                    self.stream_route
+                ));
+                self.turn_failed(false);
+            }
+            Err(e) => {
+                self.bar_prompt_pending = false;
+                eprintln!("SLIVER desktop: AI stream failed: {e}");
+                // The prompt stays in the bar, so Enter retries it.
+                self.set_status(format!("AI error: {e}"));
+                if self.repairing.take().is_some() && self.turn.is_some() {
+                    // The prompt's own answer arrived; only its repair failed: keep the answer.
+                    self.record_turn_end();
+                } else {
+                    self.turn_failed(lines > 0);
+                }
+            }
+        }
+
+        if let Some(w) = &self.window {
+            w.set_title(&self.runtime.host.chrome.workspace_title);
+        }
+        self.request_redraw();
+    }
+
+    // --------------------------------------------------------------- history
+
+    /// A stream ended with OpenUI lines: a prompt adds a version, an automatic repair changes the
+    /// version on screen.
+    fn record_turn_end(&mut self) {
+        let state = self.runtime.host.arena().canonical_source();
+        let title = self.runtime.host.chrome.workspace_title.clone();
+        let model = self.stream_route.rsplit(":: ").next().unwrap_or_default().to_string();
+        match self.turn.take() {
+            Some(t) => {
+                let secs = t.started.elapsed().as_secs_f64();
+                self.history.push(t.mode, &t.prompt, t.parent, state, &title, &model, secs, t.repairs);
+            }
+            None => self.history.amend_current(state, &title),
+        }
+        self.save_history();
+        self.refresh_history();
+    }
+
+    /// A prompt or a repair failed: the version that was on screen before it comes back, so a
+    /// half-applied answer never stays. `applied`: lines of the failed answer reached the screen.
+    fn turn_failed(&mut self, applied: bool) {
+        self.repairing = None;
+        let (before, cleared) = match self.turn.take() {
+            // A new workspace cleared the screen before its stream.
+            Some(t) => (t.before, t.mode == TurnMode::New),
+            None => (self.history.current, false),
+        };
+        match before {
+            Some(i) if applied || cleared => self.show_version(i),
+            Some(i) => {
+                self.history.view(i);
+            }
+            None => {}
+        }
+        self.refresh_history();
+    }
+
+    fn save_history(&self) {
+        if self.history.versions.is_empty() || std::env::var("SLIVER_HISTORY").is_ok_and(|v| v == "off") {
+            return;
+        }
+        if let Err(e) = self.history.save() {
+            eprintln!("SLIVER desktop: history not saved: {e}");
+        }
+    }
+
+    /// Puts the version at `index` on screen. Its state starts from the values the workspace
+    /// declares, as when the file is opened.
+    fn show_version(&mut self, index: usize) {
+        if self.runtime.host.chrome.stream_active {
+            self.set_status("Wait for the AI to finish before you change the version".to_string());
+            self.request_redraw();
+            return;
+        }
+        let Some(v) = self.history.view(index).cloned() else {
+            return;
+        };
+        self.runtime.host.state = sliver_host_core::ReactiveStateStore::new();
+        self.runtime.load_openui_document(&v.state);
+        self.runtime.host.chrome.workspace_title = v.title.clone();
+        // What waited for the previous version does not apply to this one.
+        self.timer_failed.clear();
+        self.timer_due.clear();
+        self.sources.reset_runs();
+        self.source_repairs_waiting.clear();
+        self.data_repair_waiting = false;
+        self.dragging_slider = None;
+        self.canvas_drag = None;
+        self.pending_wheel = None;
+        self.runtime.host.chrome.focused_pointer = None;
+        if let Some(w) = &self.window {
+            w.set_title(&v.title);
+        }
+        self.refresh_history();
+        self.request_redraw();
+    }
+
+    fn step_version(&mut self, delta: isize) {
+        let Some(last) = self.history.versions.len().checked_sub(1) else {
+            return;
+        };
+        let at = self.history.current.unwrap_or(last) as isize + delta;
+        if (0..=last as isize).contains(&at) {
+            self.show_version(at as usize);
+            let n = self.history.current().map_or(0, |v| v.n);
+            self.set_status(format!("Showing v{n} of {}", last + 1));
+        }
+    }
+
+    /// Adds the version on screen as the newest one: nothing is deleted.
+    fn restore_version(&mut self) {
+        if self.runtime.host.chrome.stream_active {
+            return;
+        }
+        let Some(n) = self.history.current().map(|v| v.n) else {
+            return;
+        };
+        if self.history.restore_current().is_some() {
+            self.set_status(format!("Restored v{n} as v{}", self.history.versions.len()));
+            self.save_history();
+            self.refresh_history();
+            self.request_redraw();
+        }
+    }
+
+    /// Sends the prompt of card `index` again, from the same base version.
+    fn rerun_version(&mut self, index: usize, edit_first: bool) {
+        if self.runtime.host.chrome.stream_active {
+            return;
+        }
+        let Some(v) = self.history.versions.get(index).cloned() else {
+            return;
+        };
+        if !matches!(v.mode, TurnMode::New | TurnMode::Edit) || v.prompt.is_empty() {
+            return;
+        }
+        // The base version goes on screen: Enter changes it, as the first time.
+        match v.parent.and_then(|p| self.history.versions.iter().position(|x| x.n == p)) {
+            Some(base) => self.show_version(base),
+            None => self.next_new = v.mode == TurnMode::New,
+        }
+        if v.mode == TurnMode::New {
+            self.next_new = true;
+        }
+        self.runtime.host.chrome.command_input = v.prompt.clone();
+        if edit_first {
+            self.focus_command_bar();
+            self.set_status(format!("Change the prompt of v{}, then press Enter", v.n));
+        } else {
+            self.submit_prompt(v.mode == TurnMode::Edit);
+        }
+        self.refresh_history();
+        self.request_redraw();
+    }
+
+    /// Copies the history into the chrome (cards, older version banner, mode chip) and keeps the
+    /// version on screen visible in the column.
+    fn refresh_history(&mut self) {
+        let (vw, vh) = self.logical_viewport();
+        let cards = self.history.cards();
+        let viewing_old = self.history.viewing_old();
+        let current = self.history.current;
+        let last = self.history.versions.len().checked_sub(1);
+        let prompted = self
+            .history
+            .versions
+            .iter()
+            .any(|v| matches!(v.mode, TurnMode::New | TurnMode::Edit));
+        let panel = &mut self.runtime.host.chrome.history;
+        // The column opens with the first prompt, and stays closed once the user closes it.
+        if prompted && !self.history_closed {
+            panel.visible = true;
+        }
+        panel.cards = cards;
+        panel.viewing_old = viewing_old;
+        if current.is_none() || current == last {
+            panel.first = history_first_for_latest(panel, vw, vh);
+        } else if let Some(i) = current {
+            let shown = history_geometry(panel, vw, vh)
+                .is_some_and(|g| g.cards.iter().any(|c| c.index == i));
+            if !shown {
+                panel.first = i;
+            }
+        }
+        self.refresh_target_label();
+    }
+
+    /// The chip at the left of the command bar says what Enter does.
+    fn refresh_target_label(&mut self) {
+        let command = self.modifiers.super_key() || self.modifiers.control_key();
+        let label = if self.runtime.host.arena().root.is_none() || command || self.next_new {
+            "New workspace".to_string()
+        } else {
+            let title = &self.runtime.host.chrome.workspace_title;
+            let mut short: String = title.chars().take(26).collect();
+            if short.len() < title.len() {
+                short.push('…');
+            }
+            match self.history.current() {
+                Some(v) => format!("Edit · {short} · v{}", v.n),
+                None => format!("Edit · {short}"),
+            }
+        };
+        self.runtime.host.chrome.target_label = label;
+    }
+
+    fn toggle_history(&mut self) {
+        let panel = &mut self.runtime.host.chrome.history;
+        panel.visible = !panel.visible;
+        self.history_closed = !panel.visible;
+        self.refresh_history();
+        self.request_redraw();
+    }
+
+    /// A click in the history column. Returns false when the click is outside it.
+    fn on_history_click(&mut self, cx: f32, cy: f32) -> bool {
+        let (vw, vh) = self.logical_viewport();
+        let Some(g) = history_geometry(&self.runtime.host.chrome.history, vw, vh) else {
+            return false;
+        };
+        if !g.panel.contains(cx, cy) {
+            return false;
+        }
+        if g.close.contains(cx, cy) {
+            self.toggle_history();
+        } else if g.restore.is_some_and(|b| b.contains(cx, cy)) {
+            self.restore_version();
+        } else if g.latest.is_some_and(|b| b.contains(cx, cy)) {
+            if let Some(last) = self.history.versions.len().checked_sub(1) {
+                self.show_version(last);
+            }
+        } else if let Some(c) = g.cards.iter().find(|c| c.card.contains(cx, cy)) {
+            let prompt_card = matches!(
+                self.history.versions.get(c.index).map(|v| v.mode),
+                Some(TurnMode::New | TurnMode::Edit)
+            );
+            if prompt_card && c.rerun.contains(cx, cy) {
+                self.rerun_version(c.index, false);
+            } else if prompt_card && c.edit.contains(cx, cy) {
+                self.rerun_version(c.index, true);
+            } else {
+                self.show_version(c.index);
+            }
+        }
+        self.request_redraw();
+        true
+    }
+
+    /// The wheel over the history column moves its cards. Returns false outside the column.
+    fn on_history_wheel(&mut self, dy: f32) -> bool {
+        let (vw, vh) = self.logical_viewport();
+        let (cx, cy) = self.cursor_pos;
+        let panel = &mut self.runtime.host.chrome.history;
+        let w = history_width(panel, vw);
+        if w <= 0.0 || cx < vw - w || cy < TRUSTED_CHROME_HEIGHT {
+            return false;
+        }
+        let max_first = history_first_for_latest(panel, vw, vh);
+        // A trackpad sends many small movements: one card per wheel notch (40 logical pixels).
+        self.history_wheel += dy;
+        while self.history_wheel.abs() >= 40.0 {
+            if self.history_wheel > 0.0 {
+                panel.first = panel.first.saturating_sub(1);
+                self.history_wheel -= 40.0;
+            } else {
+                panel.first = (panel.first + 1).min(max_first);
+                self.history_wheel += 40.0;
+            }
+        }
+        self.request_redraw();
+        true
+    }
+
+    // ------------------------------------------------------------- workspace
+
+    /// Writes the OpenUI source on screen to `~/.sliver/workspaces/<title>.openui`.
+    fn save_workspace(&mut self) {
+        match self.runtime.save_workspace() {
+            Ok(path) => {
+                println!("SLIVER desktop: saved {}", path.display());
+                self.set_status(format!("Saved to {}", path.display()));
+            }
+            Err(e) => self.set_status(format!("Save failed: {e}")),
+        }
+        self.request_redraw();
+    }
+}
+
+/// Slider value under the cursor x: same track (2 px inset) and range as the scene draws.
+fn slider_value_at(node: &UiNode, hit: &HitRegion, cx: f32) -> f64 {
+    let min = node.args.get(1).and_then(PropValue::as_f64).unwrap_or(0.0);
+    let max = node
+        .args
+        .get(2)
+        .and_then(PropValue::as_f64)
+        .unwrap_or(100.0)
+        .max(min + 0.001);
+    let track_x = hit.rect.x + 2.0;
+    let track_w = (hit.rect.width - 4.0).max(12.0);
+    let t = f64::from(((cx - track_x) / track_w).clamp(0.0, 1.0));
+    let raw = min + t * (max - min);
+    if max - min > 20.0 {
+        raw.round()
+    } else {
+        (raw * 10.0).round() / 10.0
+    }
+}
+
+/// `~/x` -> `$HOME/x`; surrounding quotes from a pasted path are dropped.
+fn expand_home(raw: &str) -> PathBuf {
+    let raw = raw.trim().trim_matches(['"', '\'']);
+    match raw.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(rest),
+        None => PathBuf::from(raw),
+    }
+}
+
+/// File name from a workspace title: lowercase ASCII letters and digits, dashes elsewhere.
+pub(crate) fn file_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "workspace".to_string()
+    } else {
+        slug.chars().take(64).collect()
+    }
+}
+
+/// Clipboard text. macOS reads it with `pbpaste`; other systems have no clipboard here yet.
+fn clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let mut attrs = WindowAttributes::default()
+            .with_title(self.runtime.host.chrome.workspace_title.clone())
+            .with_inner_size(LogicalSize::new(1440.0, 900.0));
+        if self.borderless_kiosk {
+            attrs = attrs
+                .with_decorations(false)
+                .with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let win = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("SLIVER desktop: cannot create the window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let size = win.inner_size();
+
+        let renderer = match SliverFrameRenderer::new_blocking(wgpu::TextureFormat::Bgra8Unorm) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SLIVER desktop: cannot start the GPU renderer: {e:#}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = match renderer.gpu.instance.create_surface(Arc::clone(&win)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SLIVER desktop: cannot create the window surface: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+        surface.configure(&renderer.gpu.device, &config);
+        // Ask for the first frame: without it the window stays empty until the first click or resize.
+        win.request_redraw();
+
+        self.window = Some(win);
+        self.surface = Some(surface);
+        self.surface_config = Some(config);
+        self.renderer = Some(renderer);
+
+        // A workspace opened from a file or a preset is the first version.
+        if self.history.versions.is_empty() && self.runtime.host.arena().root.is_some() {
+            let state = self.runtime.host.arena().canonical_source();
+            let title = self.runtime.host.chrome.workspace_title.clone();
+            self.history.push(TurnMode::Opened, "", None, state, &title, "", 0.0, 0);
+        }
+        self.refresh_history();
+        if let Some(prompt) = self.initial_prompt.take() {
+            self.runtime.host.chrome.command_input = prompt;
+            self.submit_prompt(true);
+        } else if self.runtime.host.arena().root.is_none() {
+            // Nothing to show yet: the command bar takes the keyboard at once.
+            self.runtime.host.chrome.command_focused = true;
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let timers = self.run_due_timers();
+        let sources = self.run_sources();
+        let repairs = self.run_waiting_repairs();
+        let next = [timers, sources, repairs].into_iter().flatten().min();
+        match next {
+            Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: DesktopEvent) {
+        match event {
+            DesktopEvent::Stream(pkt) => self.on_stream_packet(pkt),
+            DesktopEvent::StreamDone(result) => self.on_stream_done(result),
+            DesktopEvent::SourceDone {
+                name,
+                fingerprint,
+                result,
+            } => {
+                match &result {
+                    Ok(_) => println!("SLIVER sources: {name} read"),
+                    Err(e) => eprintln!("SLIVER sources: {name}: {e}"),
+                }
+                let failed = result.is_err();
+                self.sources
+                    .on_result(&mut self.runtime, &name, &fingerprint, result);
+                if failed {
+                    let _ = self.repair_source(&name);
+                } else {
+                    self.repair_with_data();
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                println!("SLIVER desktop: window closed");
+                event_loop.exit();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                // The mode chip says "New workspace" while Cmd is held.
+                let before = self.runtime.host.chrome.target_label.clone();
+                self.refresh_target_label();
+                if self.runtime.host.chrome.target_label != before {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                // winit gives physical pixels; the hit regions are in logical pixels.
+                let scale = self.scale_factor();
+                self.cursor_pos = ((position.x / scale) as f32, (position.y / scale) as f32);
+                if let Some(hit) = self.dragging_slider.clone() {
+                    self.apply_slider(&hit, self.cursor_pos.0);
+                }
+                if self.canvas_drag.is_some() {
+                    self.on_canvas_cursor_moved();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / self.scale_factor()) as f32,
+                };
+                if !self.on_history_wheel(dy) {
+                    self.on_canvas_wheel(dy);
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => self.on_canvas_wheel(delta as f32 * 300.0),
+            WindowEvent::DroppedFile(path) => self.on_file_dropped(path),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => self.on_left_press(),
+                ElementState::Released => self.on_left_release(),
+            },
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.on_key(&event, event_loop);
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // Moved to a display with another density: `Resized` follows, then a redraw.
+                self.request_redraw();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let (Some(surface), Some(cfg), Some(renderer)) = (
+                    &self.surface,
+                    &mut self.surface_config,
+                    &self.renderer,
+                ) {
+                    cfg.width = new_size.width.max(1);
+                    cfg.height = new_size.height.max(1);
+                    surface.configure(&renderer.gpu.device, cfg);
+                }
+                // The column holds another number of cards at this height.
+                self.refresh_history();
+                self.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.flush_canvas_input();
+                let scale = self.scale_factor() as f32;
+                if let (Some(surface), Some(cfg), Some(renderer)) = (
+                    &self.surface,
+                    &self.surface_config,
+                    &mut self.renderer,
+                ) {
+                    if let wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) =
+                        surface.get_current_texture()
+                    {
+                        let view = frame
+                            .texture
+                            .create_view(&wgpu::TextureViewDescriptor::default());
+                        let _ = renderer.render_view_frame_scaled(
+                            &mut self.runtime.host,
+                            &view,
+                            cfg.width,
+                            cfg.height,
+                            scale,
+                        );
+                        renderer.gpu.queue.present(frame);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_slug_keeps_ascii_words() {
+        assert_eq!(file_slug("Pulse — Suivi des tâches d'équipe"), "pulse-suivi-des-t-ches-d-quipe");
+        assert_eq!(file_slug("  "), "workspace");
+        assert_eq!(file_slug("SLIVER // Quant Desk"), "sliver-quant-desk");
+    }
+}

@@ -1,12 +1,20 @@
 pub mod a11y;
+pub mod canvas;
 pub mod gpu;
 pub mod layout;
 pub mod scene;
 pub mod text;
 
 pub use a11y::build_accesskit_tree_update;
+pub use canvas::{CanvasView, canvas_handler};
 pub use gpu::WgpuVectorRenderer;
-pub use layout::{DirtyLayoutEngine, HitRegion, LayoutBox, TRUSTED_CHROME_HEIGHT};
+pub use layout::{
+    DirtyLayoutEngine, HISTORY_WIDTH, HOST_COMMAND_BAR_MIN_WIDTH, HistoryCardGeometry,
+    HistoryGeometry, HitRegion, LayoutBox, SetupPanelGeometry, history_first_for_latest,
+    history_button_rect, history_geometry, history_width, wrap_chars,
+    TRUSTED_CHROME_HEIGHT, capability_modal_buttons, capability_modal_rect, host_command_bar_rect,
+    setup_panel_geometry,
+};
 pub use scene::{CompiledGpuScene, GpuInstance, compile_frame_scene};
 pub use text::{FontFamily, GlyphAtlas};
 
@@ -48,10 +56,13 @@ pub struct SliverFrameRenderer {
 impl SliverFrameRenderer {
     pub fn new_blocking(format: wgpu::TextureFormat) -> Result<Self> {
         let gpu = pollster::block_on(WgpuVectorRenderer::new(format))?;
+        let atlas = GlyphAtlas::new();
+        let mut layout = DirtyLayoutEngine::new();
+        layout.text = atlas.metrics();
         Ok(Self {
             gpu,
-            layout: DirtyLayoutEngine::new(),
-            atlas: GlyphAtlas::new(),
+            layout,
+            atlas,
             scene: CompiledGpuScene::default(),
         })
     }
@@ -69,11 +80,31 @@ impl SliverFrameRenderer {
         width: u32,
         height: u32,
     ) -> FrameStats {
+        self.render_view_frame_scaled(host, target_view, width, height, 1.0)
+    }
+
+    /// Same as `render_view_frame` on a HiDPI target: `width` and `height` are physical pixels,
+    /// `scale` is the display scale factor. Layout, hit regions and scene use logical pixels
+    /// (`physical / scale`), so a 2x display shows the widgets at their intended size.
+    pub fn render_view_frame_scaled(
+        &mut self,
+        host: &mut HostCore,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> FrameStats {
         let t_frame = Instant::now();
+        let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+        self.atlas.set_raster_scale(scale);
+        let logical_w = ((width as f32) / scale).round().max(1.0) as u32;
+        let logical_h = ((height as f32) / scale).round().max(1.0) as u32;
 
         let t_layout = Instant::now();
+        // The history column takes the right of the window; the workspace gets the rest.
+        let guest_w = logical_w - history_width(&host.chrome.history, logical_w as f32) as u32;
         self.layout
-            .resolve_layout(host.arena(), &host.state, width, height);
+            .resolve_layout(host.arena(), &host.state, guest_w, logical_h);
         let layout_us = t_layout.elapsed().as_micros() as u64;
 
         let t_scene = Instant::now();
@@ -81,16 +112,22 @@ impl SliverFrameRenderer {
             host,
             &self.layout,
             &mut self.atlas,
-            width,
-            height,
+            logical_w,
+            logical_h,
             &mut self.scene,
         );
         let a11y_tree = build_accesskit_tree_update(host, &self.layout);
         let scene_compile_us = t_scene.elapsed().as_micros() as u64;
 
         let t_gpu = Instant::now();
-        self.gpu
-            .render_to_view(target_view, width, height, &mut self.atlas, &self.scene);
+        self.gpu.render_to_view(
+            target_view,
+            width,
+            height,
+            scale,
+            &mut self.atlas,
+            &self.scene,
+        );
         let gpu_submit_us = t_gpu.elapsed().as_micros() as u64;
 
         host.arena_mut().clear_all_dirty();
@@ -117,9 +154,12 @@ impl SliverFrameRenderer {
         out_path: impl AsRef<Path>,
     ) -> Result<FrameStats> {
         let t_frame = Instant::now();
+        // A PNG is rendered at 1 physical pixel per logical pixel, whatever the display.
+        self.atlas.set_raster_scale(1.0);
         let t_layout = Instant::now();
+        let guest_w = width - history_width(&host.chrome.history, width as f32) as u32;
         self.layout
-            .resolve_layout(host.arena(), &host.state, width, height);
+            .resolve_layout(host.arena(), &host.state, guest_w, height);
         let layout_us = t_layout.elapsed().as_micros() as u64;
 
         let t_scene = Instant::now();

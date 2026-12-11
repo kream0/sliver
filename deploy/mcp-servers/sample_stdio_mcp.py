@@ -3,6 +3,8 @@
 Standard Model Context Protocol (MCP 2025-03-26) JSON-RPC 2.0 stdio server
 for verifying SLIVER's embedded McpClientHub subprocess discovery & 3-tier capability gating.
 """
+from __future__ import annotations  # `dict | None` on the macOS system Python 3.9
+
 import json
 import os
 import sys

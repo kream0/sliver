@@ -1,7 +1,8 @@
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
 
-pub const ATLAS_SIZE: u32 = 1024;
+/// 2048 and not 1024: on a HiDPI display the glyphs are rasterized at 2x, so each takes 4x the room.
+pub const ATLAS_SIZE: u32 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFamily {
@@ -38,7 +39,35 @@ struct GlyphCacheKey {
     size_tenths: u16,
 }
 
-/// Dynamic 1024x1024 R8Unorm GPU Glyph Atlas with OpenType/TrueType shaping (`Inter` + `JetBrains Mono`)
+/// Font handles that measure text without touching the atlas. The layout engine uses them to give
+/// the items of a row their width.
+#[derive(Clone, Default)]
+pub struct TextMetrics {
+    sans_regular: Option<FontArc>,
+    sans_bold: Option<FontArc>,
+    mono: Option<FontArc>,
+}
+
+impl TextMetrics {
+    /// Single-line width in logical pixels, with the advances the atlas uses.
+    pub fn width(&self, text: &str, px_size: f32, family: FontFamily) -> f32 {
+        let font = match family {
+            FontFamily::SansRegular => self.sans_regular.as_ref(),
+            FontFamily::SansSemiBold => self.sans_bold.as_ref(),
+            FontFamily::Mono => self.mono.as_ref(),
+        };
+        let line = text.split('\n').next().unwrap_or_default();
+        match font {
+            Some(font) => {
+                let scaled = font.as_scaled(PxScale::from(px_size));
+                line.chars().map(|ch| scaled.h_advance(scaled.glyph_id(ch))).sum()
+            }
+            None => line.chars().count() as f32 * px_size * 0.6,
+        }
+    }
+}
+
+/// Dynamic 2048x2048 R8Unorm GPU Glyph Atlas with OpenType/TrueType shaping (`Inter` + `JetBrains Mono`)
 /// plus a zero-dependency built-in pixel fallback so bare-metal fontless initramfs boots never fail.
 pub struct GlyphAtlas {
     sans_regular: Option<FontArc>,
@@ -50,6 +79,9 @@ pub struct GlyphAtlas {
     cursor_y: u32,
     row_height: u32,
     pub dirty: bool,
+    /// Physical pixels per logical pixel. Glyphs are rasterized at `px_size * raster_scale`;
+    /// their metrics stay in logical pixels, so the layout does not change and the text stays sharp.
+    raster_scale: f32,
 }
 
 impl Default for GlyphAtlas {
@@ -93,7 +125,24 @@ impl GlyphAtlas {
             cursor_y: 2,
             row_height: 0,
             dirty: true,
+            raster_scale: 1.0,
         }
+    }
+
+    /// Sets the display scale factor (2.0 on a Retina display). A new value empties the atlas,
+    /// because every cached glyph was rasterized at the old scale.
+    pub fn set_raster_scale(&mut self, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+        if (scale - self.raster_scale).abs() < 0.01 {
+            return;
+        }
+        self.raster_scale = scale;
+        self.cache.clear();
+        self.pixels.fill(0);
+        self.cursor_x = 2;
+        self.cursor_y = 2;
+        self.row_height = 0;
+        self.dirty = true;
     }
 
     pub fn has_system_fonts(&self) -> bool {
@@ -114,6 +163,9 @@ impl GlyphAtlas {
         let baseline_y = y + px_size * 0.82;
         let limit_x = x + max_width.max(4.0);
         let mut out = Vec::with_capacity(text.len());
+        // Snap each glyph to a physical pixel, not a logical one, so a 2x display keeps its sharpness.
+        let s = self.raster_scale;
+        let snap = |v: f32| (v * s).round() / s;
 
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' {
@@ -125,8 +177,8 @@ impl GlyphAtlas {
             }
             if entry.width_px > 0.0 && entry.height_px > 0.0 {
                 out.push(PositionedGlyphQuad {
-                    x: (pen_x + entry.bearing_x).round(),
-                    y: (baseline_y + entry.bearing_y).round(),
+                    x: snap(pen_x + entry.bearing_x),
+                    y: snap(baseline_y + entry.bearing_y),
                     w: entry.width_px,
                     h: entry.height_px,
                     uv_min: entry.uv_min,
@@ -136,6 +188,15 @@ impl GlyphAtlas {
             pen_x += entry.advance_x;
         }
         out
+    }
+
+    /// Font handles for measuring text outside the atlas (`TextMetrics`).
+    pub fn metrics(&self) -> TextMetrics {
+        TextMetrics {
+            sans_regular: self.sans_regular.clone(),
+            sans_bold: self.sans_bold.clone(),
+            mono: self.mono.clone(),
+        }
     }
 
     /// Measures single-line width in pixels without emitting quads.
@@ -167,10 +228,21 @@ impl GlyphAtlas {
             FontFamily::Mono => self.mono.clone(),
         };
 
-        let entry = if let Some(font) = font_opt {
-            self.rasterize_with_ab_glyph(&font, ch, px_size)
+        // Rasterize at the physical size, then bring the metrics back to logical pixels:
+        // the quad keeps its logical size and samples a bitmap `raster_scale` times denser.
+        let s = self.raster_scale;
+        let physical = if let Some(font) = font_opt {
+            self.rasterize_with_ab_glyph(&font, ch, px_size * s)
         } else {
-            self.rasterize_fallback_block(ch, px_size)
+            self.rasterize_fallback_block(ch, px_size * s)
+        };
+        let entry = GlyphEntry {
+            width_px: physical.width_px / s,
+            height_px: physical.height_px / s,
+            bearing_x: physical.bearing_x / s,
+            bearing_y: physical.bearing_y / s,
+            advance_x: physical.advance_x / s,
+            ..physical
         };
 
         self.cache.insert(key, entry);

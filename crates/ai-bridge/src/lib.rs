@@ -1,6 +1,7 @@
 pub mod mcp;
 pub mod prompt_cache;
 pub mod router;
+pub mod sources;
 pub mod transport;
 
 pub use mcp::{
@@ -15,14 +16,41 @@ pub use transport::{AiStreamPacket, SharedAiTransport};
 
 use anyhow::Result;
 use sliver_host_core::HostCore;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// Unified Layer 4 Cloud AI Integration, KV-Cache Prefix Manager, 2-Tier Router, and Embedded MCP Hub.
 pub struct AiBridge {
-    pub cache: PromptCacheManager,
+    /// Shared with the background stream tasks (`PreparedStream`), hence the `Arc`.
+    pub cache: Arc<PromptCacheManager>,
     pub router: TwoTierModelRouter,
     pub transport: SharedAiTransport,
     pub mcp: McpClientHub,
+}
+
+/// One routed AI request that owns everything it needs: it runs on any task or thread,
+/// without a borrow of the `HostCore`. The host applies the packets with `apply_stream_packet`.
+pub struct PreparedStream {
+    pub route: RouteSelection,
+    pub prompt: String,
+    pub existing_dsl: Option<String>,
+    transport: SharedAiTransport,
+    cache: Arc<PromptCacheManager>,
+}
+
+impl PreparedStream {
+    /// Streams the answer onto `tx`. Returns when the model ends, fails, or `tx` has no receiver.
+    pub async fn run(self, tx: mpsc::Sender<AiStreamPacket>) -> Result<()> {
+        self.transport
+            .stream_openui(
+                &self.route,
+                &self.cache,
+                &self.prompt,
+                self.existing_dsl.as_deref(),
+                tx,
+            )
+            .await
+    }
 }
 
 impl AiBridge {
@@ -30,11 +58,62 @@ impl AiBridge {
         let transport = SharedAiTransport::new()?;
         let mcp = McpClientHub::new(transport.http_client());
         Ok(Self {
-            cache: PromptCacheManager::new(),
+            cache: Arc::new(PromptCacheManager::new()),
             router: TwoTierModelRouter::new(None),
             transport,
             mcp,
         })
+    }
+
+    /// Routes `prompt` and marks the stream as active in the host chrome. With a workspace already
+    /// on screen, the request carries its OpenUI source, so the model evolves it instead of starting over.
+    pub fn prepare_stream(
+        &self,
+        host: &mut HostCore,
+        prompt: &str,
+        force_deep_tier: bool,
+    ) -> PreparedStream {
+        // A workspace without `root` (a repair round) still sends its source to the model.
+        let has_existing = host.arena().root.is_some() || !host.dsl_transcript.trim().is_empty();
+        let route = self
+            .router
+            .route(prompt, has_existing, force_deep_tier, &host.vault);
+
+        host.chrome.active_provider = format!("{} ({})", route.provider.name(), route.model_id);
+        host.chrome.active_model_tier = route.tier.label().to_string();
+        host.chrome.stream_active = true;
+
+        PreparedStream {
+            route,
+            prompt: prompt.to_string(),
+            // The current state, one statement per name: the raw transcript holds every old
+            // version of each name, and the model may rebuild from a stale one.
+            existing_dsl: has_existing.then(|| {
+                let folded = host.arena().canonical_source();
+                // `SLIVER_CONTEXT=transcript` restores the old context, for A/B evaluations.
+                let raw = std::env::var("SLIVER_CONTEXT").is_ok_and(|v| v == "transcript");
+                if raw || folded.trim().is_empty() { host.dsl_transcript.clone() } else { folded }
+            }),
+            transport: self.transport.clone(),
+            cache: Arc::clone(&self.cache),
+        }
+    }
+
+    /// Applies one stream packet to the host and returns the number of AST patches it committed.
+    pub fn apply_stream_packet(host: &mut HostCore, pkt: AiStreamPacket) -> usize {
+        match pkt {
+            AiStreamPacket::Started { .. } => 0,
+            AiStreamPacket::FirstToken { ttft_ms } => {
+                host.chrome.last_ttft_ms = ttft_ms;
+                0
+            }
+            AiStreamPacket::TextDelta { chunk } => host.ingest_stream_chunk(&chunk).len(),
+            AiStreamPacket::Finished { tok_per_sec, .. } => {
+                host.chrome.stream_tok_per_sec = tok_per_sec;
+                host.chrome.stream_active = false;
+                host.finalize_stream().len()
+            }
+        }
     }
 
     /// Routes and streams a full OpenUI Lang synthesis or evolution directly into `HostCore`,
@@ -45,52 +124,25 @@ impl AiBridge {
         prompt: &str,
         force_deep_tier: bool,
     ) -> Result<(RouteSelection, usize)> {
-        let has_existing = host.arena().root.is_some();
-        let route = self
-            .router
-            .route(prompt, has_existing, force_deep_tier, &host.vault);
+        let job = self.prepare_stream(host, prompt, force_deep_tier);
+        let route = job.route.clone();
+        let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
 
-        host.chrome.active_provider = format!("{} ({})", route.provider.name(), route.model_id);
-        host.chrome.active_model_tier = route.tier.label().to_string();
-        host.chrome.stream_active = true;
-
-        let existing_dsl = if has_existing {
-            Some(host.dsl_transcript.clone())
-        } else {
-            None
+        // The producer and the consumer run concurrently: the channel holds 64 packets, so a
+        // producer awaited to completion before the first `recv` blocks forever on a long answer.
+        // The producer owns `tx`; when it returns, `tx` drops and `recv` ends the consumer loop.
+        let producer = job.run(tx);
+        let consumer = async {
+            let mut committed_patches = 0usize;
+            while let Some(pkt) = rx.recv().await {
+                committed_patches += Self::apply_stream_packet(host, pkt);
+            }
+            committed_patches
         };
 
-        let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
-        let route_clone = route.clone();
-        let prompt_owned = prompt.to_string();
-
-        // Stream chunks while incrementally patching the SlotMap line-by-line!
-        self.transport
-            .stream_openui(
-                &route_clone,
-                &self.cache,
-                &prompt_owned,
-                existing_dsl.as_deref(),
-                tx,
-            )
-            .await?;
-
-        let mut committed_patches = 0usize;
-        while let Some(pkt) = rx.recv().await {
-            match pkt {
-                AiStreamPacket::Started { .. } => {}
-                AiStreamPacket::FirstToken { ttft_ms } => {
-                    host.chrome.last_ttft_ms = ttft_ms;
-                }
-                AiStreamPacket::TextDelta { chunk } => {
-                    committed_patches += host.ingest_stream_chunk(&chunk).len();
-                }
-                AiStreamPacket::Finished { tok_per_sec, .. } => {
-                    host.chrome.stream_tok_per_sec = tok_per_sec;
-                    committed_patches += host.finalize_stream().len();
-                }
-            }
-        }
+        let (produced, committed_patches) = tokio::join!(producer, consumer);
+        host.chrome.stream_active = false;
+        produced?;
 
         Ok((route, committed_patches))
     }

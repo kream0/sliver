@@ -123,7 +123,18 @@ impl ReactiveStateStore {
     /// Resolves a `PropValue` dynamically against live state (returning concrete JSON `Value`).
     pub fn resolve_prop(&self, prop: &PropValue) -> Value {
         match prop {
-            PropValue::StatePointer(ptr) => self.get(ptr).cloned().unwrap_or(Value::Null),
+            PropValue::StatePointer(ptr) => self.get(ptr).cloned().unwrap_or_else(|| {
+                // `$items.length` reaches here as `/items/length`: give the size of the list or text.
+                ptr.strip_suffix("/length")
+                    .and_then(|parent| self.get(parent))
+                    .and_then(|v| match v {
+                        Value::Array(a) => Some(Value::from(a.len())),
+                        Value::String(s) => Some(Value::from(s.chars().count())),
+                        Value::Object(o) => Some(Value::from(o.len())),
+                        _ => None,
+                    })
+                    .unwrap_or(Value::Null)
+            }),
             PropValue::List(items) => {
                 Value::Array(items.iter().map(|i| self.resolve_prop(i)).collect())
             }

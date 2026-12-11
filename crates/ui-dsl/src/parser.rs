@@ -1,8 +1,9 @@
 use crate::ast::{
     ActionDef, ActionId, ActionTarget, ComputeDef, ComputeId, DiagnosticSeverity, DirtyFlags,
-    NodeId, ParseDiagnostic, PropValue, UiNode, UiTreeArena, WidgetKind, normalize_pointer_root,
+    InputDef, NodeId, ParseDiagnostic, PropValue, SourceDef, UiNode, UiTreeArena, WidgetKind,
+    normalize_pointer_root,
 };
-use crate::catalog::resolve_widget_name;
+use crate::catalog::{arg_slots, resolve_widget_name};
 use crate::lexer::{SpannedToken, Token, extract_js_dependencies, lex_line};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +29,8 @@ pub enum LinePatch {
         target: String,
         dependencies: Vec<String>,
     },
+    /// `@source name = {...}` or `@input name = {...}` declared.
+    DataDeclared { line: usize, name: String },
     /// `@action name(...) = ...` registered.
     ActionRegistered {
         line: usize,
@@ -58,6 +61,9 @@ pub struct StreamingParser {
     multiline_block: Option<String>,
     brace_balance: i32,
     current_line_no: usize,
+    /// The last complete `@compute`, `@action` or `@every` statement: a next line that starts
+    /// with `.filter(...)` or `&& ...` continues it.
+    last_script: Option<String>,
 }
 
 impl StreamingParser {
@@ -66,6 +72,7 @@ impl StreamingParser {
             arena: UiTreeArena::new(),
             line_buffer: String::with_capacity(256),
             multiline_block: None,
+            last_script: None,
             brace_balance: 0,
             current_line_no: 0,
         }
@@ -77,6 +84,7 @@ impl StreamingParser {
             arena,
             line_buffer: String::with_capacity(256),
             multiline_block: None,
+            last_script: None,
             brace_balance: 0,
             current_line_no,
         }
@@ -131,13 +139,43 @@ impl StreamingParser {
         self.current_line_no += 1;
         let trimmed = raw.trim();
 
-        // Accumulate multiline `@state { ... }` or `@meta { ... }` blocks if braces span lines.
+        // `@compute xs = $rows` then `  .filter(...)` on the next line: one statement.
+        if self.multiline_block.is_none() && is_chain_continuation(trimmed) {
+            if let Some(prev) = self.last_script.take() {
+                let combined = format!("{prev}\n{trimmed}");
+                let balance = brace_delta(&combined);
+                if balance > 0 {
+                    self.brace_balance = balance;
+                    self.multiline_block = Some(combined);
+                    return None;
+                }
+                self.last_script = Some(combined.clone());
+                return Some(commit_statement(&mut self.arena, &combined, self.current_line_no));
+            }
+        }
+
+        // Accumulate a statement whose brackets span several lines (`@state { ...`, `@compute x = [ ...`).
         if let Some(mut acc) = self.multiline_block.take() {
-            acc.push(' ');
+            if starts_new_statement(trimmed) {
+                // The open block never closed: commit it as it is (the parser heals what it can)
+                // instead of letting one unbalanced bracket swallow the rest of the stream.
+                self.brace_balance = 0;
+                let flushed = commit_statement(&mut self.arena, &acc, self.current_line_no - 1);
+                if let Some(next) = self.process_raw_line_fresh(raw) {
+                    return Some(next);
+                }
+                return Some(flushed);
+            }
+            acc.push(if acc.starts_with("@compute") || acc.starts_with("@action") || acc.starts_with("@every") {
+                '\n'
+            } else {
+                ' '
+            });
             acc.push_str(trimmed);
             self.brace_balance += brace_delta(trimmed);
             if self.brace_balance <= 0 {
                 self.brace_balance = 0;
+                self.last_script = is_script_statement(&acc).then(|| acc.clone());
                 return Some(commit_statement(
                     &mut self.arena,
                     &acc,
@@ -148,6 +186,17 @@ impl StreamingParser {
                 return None;
             }
         }
+        let patch = self.process_raw_line_fresh(raw);
+        if !trimmed.is_empty() {
+            // A one-line script can be continued; anything else ends the chain.
+            self.last_script = (self.multiline_block.is_none() && is_script_statement(trimmed)).then(|| trimmed.to_string());
+        }
+        patch
+    }
+
+    /// Handles a line that does not continue an open multi-line block.
+    fn process_raw_line_fresh(&mut self, raw: &str) -> Option<LinePatch> {
+        let trimmed = raw.trim();
 
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
             return Some(LinePatch::NoOp {
@@ -155,8 +204,8 @@ impl StreamingParser {
             });
         }
 
-        // Ignore accidental markdown code fences from uncalibrated local models (self-healing!)
-        if trimmed.starts_with("```") {
+        // Ignore accidental markdown code fences and stray HTML tags (`</br>`, `<hr/>`) from models.
+        if trimmed.starts_with("```") || is_stray_html_tag(trimmed) {
             self.arena.diagnostics.push(ParseDiagnostic {
                 line: self.current_line_no,
                 severity: DiagnosticSeverity::Autofixed,
@@ -169,11 +218,7 @@ impl StreamingParser {
         }
 
         let delta = brace_delta(trimmed);
-        if (trimmed.starts_with("@state")
-            || trimmed.starts_with("@meta")
-            || (trimmed.contains('=') && !trimmed.starts_with("@compute") && !trimmed.starts_with("@action")))
-            && delta > 0
-        {
+        if (trimmed.starts_with('@') || trimmed.contains('=')) && delta > 0 {
             self.brace_balance = delta;
             self.multiline_block = Some(trimmed.to_string());
             return None;
@@ -187,13 +232,35 @@ impl StreamingParser {
     }
 }
 
+/// True when `line` begins a new statement: a directive or a widget definition (`name = Widget(`).
+fn starts_new_statement(line: &str) -> bool {
+    const DIRECTIVES: [&str; 6] = ["@meta", "@state", "@compute", "@action", "@every", "@source"];
+    if DIRECTIVES.iter().any(|d| line.starts_with(d)) || line.starts_with("@input") {
+        return true;
+    }
+    let Some((lhs, rhs)) = line.split_once('=') else {
+        return false;
+    };
+    let lhs = lhs.trim();
+    let rhs = rhs.trim_start();
+    // `x = Math.cos(a)` inside a JS block is not a widget definition: the name must be a widget.
+    let callee: String = rhs
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    !lhs.is_empty()
+        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && rhs[callee.len()..].starts_with('(')
+        && resolve_widget_name(&callee).is_some()
+}
+
 fn brace_delta(s: &str) -> i32 {
     let mut delta = 0i32;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' | b'\'' => {
+            b'"' | b'\'' | b'`' => {
                 let q = bytes[i];
                 i += 1;
                 while i < bytes.len() {
@@ -217,9 +284,63 @@ fn brace_delta(s: &str) -> i32 {
     delta
 }
 
+/// `a, m = b, s = c` after `@compute h =`: the parts split at the top-level commas, when each
+/// part after the first is `name = expression`. The first entry's name is empty (the caller
+/// knows it). `None` for any other expression.
+fn split_declaration_list(expr: &str) -> Option<Vec<(String, String)>> {
+    let mut parts = Vec::new();
+    let (mut depth, mut quote, mut start) = (0i32, None::<char>, 0usize);
+    let mut prev = ' ';
+    for (i, c) in expr.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q && prev != '\\' {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(expr[start..i].trim().to_string());
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        prev = c;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(expr[start..].trim().to_string());
+    let mut out = vec![(String::new(), parts[0].clone())];
+    for part in &parts[1..] {
+        let (name, value) = part.split_once('=')?;
+        let name = name.trim().trim_start_matches('$');
+        let value = value.trim();
+        let ident = !name.is_empty()
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        // `a == b` or `x => y` is not a declaration.
+        if !ident || value.is_empty() || value.starts_with('=') || value.starts_with('>') {
+            return None;
+        }
+        out.push((name.to_string(), value.to_string()));
+    }
+    if out[0].1.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
 /// Parses and commits a single statement line into `UiTreeArena` with full self-healing.
 pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> LinePatch {
     arena.committed_lines = arena.committed_lines.max(line_no);
+    if !line.trim().is_empty() {
+        arena.statements.push(line.trim().to_string());
+    }
 
     // 1. Handle `@compute ident = <raw JS expression>` directly before general token parsing
     if let Some(rest) = line.strip_prefix("@compute") {
@@ -227,27 +348,25 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
         if let Some(eq_idx) = rest.find('=') {
             let target = rest[..eq_idx].trim().trim_start_matches('$').to_string();
             let expr = rest[eq_idx + 1..].trim().to_string();
+            // `@compute h = a, m = b, s = c` (a JavaScript `const` list): one compute per name.
+            if let Some(more) = split_declaration_list(&expr) {
+                let mut last = None;
+                for (name, part) in std::iter::once((target.clone(), more[0].1.clone()))
+                    .chain(more.into_iter().skip(1))
+                {
+                    last = Some((register_compute(arena, &name, part, line_no), name));
+                }
+                if let Some(((id, deps), target)) = last {
+                    return LinePatch::ComputeRegistered {
+                        line: line_no,
+                        compute_id: id,
+                        target,
+                        dependencies: deps,
+                    };
+                }
+            }
             if !target.is_empty() && !expr.is_empty() {
-                let deps = extract_js_dependencies(&expr);
-                let id = if let Some(&existing_id) = arena.compute_by_target.get(&target) {
-                    if let Some(c) = arena.computes.get_mut(existing_id) {
-                        c.expression = expr;
-                        c.dependencies = deps.clone();
-                        c.source_line = line_no;
-                    }
-                    existing_id
-                } else {
-                    let id = arena.computes.insert_with_key(|id| ComputeDef {
-                        id,
-                        target: target.clone(),
-                        expression: expr,
-                        dependencies: deps.clone(),
-                        source_line: line_no,
-                    });
-                    arena.compute_by_target.insert(target.clone(), id);
-                    id
-                };
-                arena.revision += 1;
+                let (id, deps) = register_compute(arena, &target, expr, line_no);
                 return LinePatch::ComputeRegistered {
                     line: line_no,
                     compute_id: id,
@@ -262,6 +381,25 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
     if let Some(rest) = line.strip_prefix("@action") {
         if let Some(patch) = parse_action_directive(arena, rest.trim(), line_no) {
             return patch;
+        }
+    }
+
+    // 3. Handle `@every <ms> = <JS state mutation>` (animation and polling timers)
+    if let Some(rest) = line.strip_prefix("@every") {
+        if let Some((lhs, script)) = rest.split_once('=') {
+            let digits: String = lhs.trim().chars().take_while(char::is_ascii_digit).collect();
+            let script = script.trim();
+            if let (Ok(ms), false) = (digits.parse::<u64>(), script.is_empty()) {
+                // One timer per interval: re-emitting `@every 33 = ...` replaces the previous one.
+                let ms = ms.clamp(16, 3_600_000);
+                let name = format!("__every_{ms}");
+                if let Some(patch) =
+                    parse_action_directive(arena, &format!("{name}() = {script}"), line_no)
+                {
+                    arena.timers.insert(name, ms);
+                    return patch;
+                }
+            }
         }
     }
 
@@ -323,6 +461,108 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
                 }
                 Err(reason) => return degrade_line(arena, line, line_no, reason),
             },
+            "source" | "input" => {
+                let name = match (cursor.next(), cursor.next()) {
+                    (Some(Token::Ident(n) | Token::StatePtr(n)), Some(Token::Equals)) => {
+                        n.trim_start_matches(['$', '/']).to_string()
+                    }
+                    _ => {
+                        // `@source: null`, `@source none`, `@input {}`: an empty directive says nothing.
+                        let rest = line.trim_start().trim_start_matches('@').trim_start_matches(dir).trim();
+                        let rest = rest.trim_start_matches([':', '=']).trim();
+                        if matches!(rest, "" | "null" | "none" | "{}" | "[]" | "undefined") {
+                            arena.diagnostics.push(ParseDiagnostic {
+                                line: line_no,
+                                severity: DiagnosticSeverity::Autofixed,
+                                message: format!("Ignored an empty `@{dir}` line"),
+                                raw_line: line.to_string(),
+                            });
+                            return LinePatch::NoOp { line: line_no };
+                        }
+                        return degrade_line(arena, line, line_no, format!("Expected `@{dir} name = {{...}}`"));
+                    }
+                };
+                let map = match cursor.parse_map_or_json(arena, line_no) {
+                    Ok(map) => map,
+                    Err(reason) => return degrade_line(arena, line, line_no, reason),
+                };
+                let text = |k: &str| map.get(k).and_then(PropValue::as_str).map(str::to_string);
+                let flag = |k: &str| map.get(k).and_then(PropValue::as_bool).unwrap_or(false);
+                if dir == "source" {
+                    let file = map.get("file").and_then(|v| match v {
+                        PropValue::Bool(true) => Some("any".to_string()),
+                        PropValue::String(s) => Some(s.trim_start_matches('.').to_ascii_lowercase()),
+                        _ => None,
+                    });
+                    // `url: $full_url` takes the whole URL from a state key or `@compute`.
+                    let url = match map.get("url") {
+                        Some(PropValue::StatePointer(p)) => format!("${}", p.trim_start_matches(['$', '/'])),
+                        _ => text("url").unwrap_or_default(),
+                    };
+                    if url.is_empty() && file.is_none() {
+                        return degrade_line(arena, line, line_no, "@source needs a `url` or `file`".to_string());
+                    }
+                    let headers = match map.get("headers") {
+                        Some(PropValue::Map(h)) => h
+                            .iter()
+                            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                            .collect(),
+                        _ => BTreeMap::new(),
+                    };
+                    let every_secs = map
+                        .get("every")
+                        .and_then(PropValue::as_f64)
+                        .filter(|s| *s > 0.0)
+                        .map(|s| (s as u64).max(10));
+                    arena.sources.insert(
+                        name.clone(),
+                        SourceDef {
+                            name: name.clone(),
+                            url,
+                            every_secs,
+                            pick: text("pick").or_else(|| text("path")),
+                            headers,
+                            file,
+                            label: text("label"),
+                            line: line_no,
+                        },
+                    );
+                    // The data, its status and its error are state keys widgets can read at once.
+                    for (key, value) in [
+                        (name.clone(), Value::Null),
+                        (format!("{name}_status"), Value::String("waiting".into())),
+                        (format!("{name}_error"), Value::String(String::new())),
+                        (format!("{name}_updated"), Value::String(String::new())),
+                        (format!("{name}_updated_ms"), Value::from(0)),
+                    ] {
+                        arena.initial_state.entry(key).or_insert(value);
+                    }
+                } else {
+                    let secret = flag("secret");
+                    arena.inputs.insert(
+                        name.clone(),
+                        InputDef {
+                            name: name.clone(),
+                            label: text("label").unwrap_or_else(|| name.replace('_', " ")),
+                            placeholder: text("placeholder"),
+                            help: text("help"),
+                            secret,
+                            host: text("host").or_else(|| text("for")),
+                            optional: flag("optional"),
+                            line: line_no,
+                        },
+                    );
+                    if !secret {
+                        let default = map.get("default").map(PropValue::to_json_value);
+                        arena
+                            .initial_state
+                            .entry(name.clone())
+                            .or_insert(default.unwrap_or(Value::String(String::new())));
+                    }
+                }
+                arena.revision += 1;
+                return LinePatch::DataDeclared { line: line_no, name };
+            }
             other => {
                 return degrade_line(
                     arena,
@@ -353,6 +593,16 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
             }
         }
         (Some(Token::Ident(comp)), Some(Token::LParen)) => {
+            // A bare widget line is the root only while the workspace has none: a stray
+            // `Text(...)` after `root = Stack(...)` must not replace the whole interface.
+            if arena.symbols.contains_key("root") {
+                return degrade_line(
+                    arena,
+                    line,
+                    line_no,
+                    "A widget line without a name, after `root`: ignored".to_string(),
+                );
+            }
             let comp = comp.to_string();
             cursor.next();
             (Some("root".to_string()), comp)
@@ -467,6 +717,23 @@ fn parse_action_directive(arena: &mut UiTreeArena, rest: &str, line_no: usize) -
         id
     };
 
+    // `on_select: pick` written before `@action pick`: the reference became a placeholder node.
+    if let Some(&ph) = arena.symbols.get(&name) {
+        if arena.nodes.get(ph).is_some_and(|n| n.kind == WidgetKind::PendingPlaceholder) {
+            let is_ph = |v: &PropValue| matches!(v, PropValue::Node(id) if *id == ph);
+            for node in arena.nodes.values_mut() {
+                for v in node.named_props.values_mut().chain(node.args.iter_mut()) {
+                    if is_ph(v) {
+                        *v = PropValue::ActionRef(name.clone());
+                    }
+                }
+                node.children.retain(|c| *c != ph);
+            }
+            arena.nodes.remove(ph);
+            arena.symbols.remove(&name);
+        }
+    }
+
     arena.revision += 1;
     Some(LinePatch::ActionRegistered {
         line: line_no,
@@ -564,10 +831,10 @@ fn build_widget_node(
             let key = key.to_string();
             cursor.next();
             cursor.next();
-            let val = cursor.parse_prop_value(arena, line_no, raw_line)?;
+            let val = parse_arg_value(arena, cursor, line_no, raw_line)?;
             named_props.insert(key, val);
         } else {
-            let val = cursor.parse_prop_value(arena, line_no, raw_line)?;
+            let val = parse_arg_value(arena, cursor, line_no, raw_line)?;
             args.push(val);
         }
 
@@ -575,6 +842,8 @@ fn build_widget_node(
             cursor.next();
         }
     }
+
+    let args = bind_named_args(resolved.kind, args, &mut named_props);
 
     // Collect direct child NodeIds and reactive state pointers
     let mut children: SmallVec<[NodeId; 8]> = SmallVec::new();
@@ -641,6 +910,309 @@ fn build_widget_node(
     }
 
     Ok((node_id, resolved.kind, resolved_placeholder))
+}
+
+/// Registers or replaces the `@compute` that writes `target`.
+fn register_compute(
+    arena: &mut UiTreeArena,
+    target: &str,
+    expr: String,
+    line_no: usize,
+) -> (ComputeId, Vec<String>) {
+    let deps = extract_js_dependencies(&expr);
+    let id = if let Some(&existing_id) = arena.compute_by_target.get(target) {
+        if let Some(c) = arena.computes.get_mut(existing_id) {
+            c.expression = expr;
+            c.dependencies = deps.clone();
+            c.source_line = line_no;
+        }
+        existing_id
+    } else {
+        let id = arena.computes.insert_with_key(|id| ComputeDef {
+            id,
+            target: target.to_string(),
+            expression: expr,
+            dependencies: deps.clone(),
+            source_line: line_no,
+        });
+        arena.compute_by_target.insert(target.to_string(), id);
+        id
+    };
+    arena.revision += 1;
+    (id, deps)
+}
+
+/// Parses one widget argument.
+///
+/// The lexer drops operator characters, so `"avg " + $p + "%"` arrives as three values. When a
+/// scalar value is followed by an operator, a call or a leading `!`, the whole argument is an
+/// inline JS expression: it becomes a synthetic `@compute` and the argument points at its result.
+fn parse_arg_value(
+    arena: &mut UiTreeArena,
+    cursor: &mut TokenCursor<'_>,
+    line_no: usize,
+    raw_line: &str,
+) -> Result<PropValue, String> {
+    let start = cursor.offset();
+    // `Object.keys($budgets)`, `Math.round($x)`, `new Date($t)`: JavaScript, not a child reference.
+    if let Some(start) = start {
+        const JS_HEADS: [&str; 10] =
+            ["Object.", "Math.", "JSON.", "Array.", "Number(", "Number.", "String(", "Date.", "new ", "Boolean("];
+        if JS_HEADS.iter().any(|h| raw_line[start..].starts_with(h)) {
+            let end = scan_expression_end(raw_line, start);
+            let expr = raw_line[start..end].trim().to_string();
+            cursor.skip_to(end);
+            let owner = line_symbol(raw_line).map_or_else(|| format!("L{line_no}"), str::to_string);
+            let target = format!("__expr_{owner}_{start}");
+            register_compute(arena, &target, expr, line_no);
+            return Ok(PropValue::StatePointer(target));
+        }
+    }
+    // `["Value of " + $fmt($amount), "Rate"]`: a data list holding expressions is one JS expression.
+    if let (Some(start), Some(Token::LBracket)) = (start, cursor.peek()) {
+        let end = scan_expression_end(raw_line, start);
+        let text = &raw_line[start..end];
+        let inner = text.trim().trim_start_matches('[');
+        let has_call = inner.contains("$") && {
+            // `$name(` calls a helper.
+            let b = inner.as_bytes();
+            (0..b.len()).any(|i| {
+                b[i] == b'$' && {
+                    let mut j = i + 1;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    j > i + 1 && b.get(j) == Some(&b'(')
+                }
+            })
+        };
+        if !calls_widget(text) && (has_call || has_operator_outside_quotes(inner.trim_end_matches(']'))) {
+            let expr = text.trim().to_string();
+            cursor.skip_to(end);
+            let owner = line_symbol(raw_line).map_or_else(|| format!("L{line_no}"), str::to_string);
+            let target = format!("__expr_{owner}_{start}");
+            register_compute(arena, &target, expr, line_no);
+            return Ok(PropValue::StatePointer(target));
+        }
+    }
+    // `(a || b) && c`: a parenthesised expression is never a literal.
+    if let (Some(start), Some(Token::LParen)) = (start, cursor.peek()) {
+        let end = scan_expression_end(raw_line, start);
+        let expr = raw_line[start..end].trim().to_string();
+        cursor.skip_to(end);
+        let owner = line_symbol(raw_line).map_or_else(|| format!("L{line_no}"), str::to_string);
+        let target = format!("__expr_{owner}_{start}");
+        register_compute(arena, &target, expr, line_no);
+        return Ok(PropValue::StatePointer(target));
+    }
+    let val = cursor.parse_prop_value(arena, line_no, raw_line)?;
+    let Some(start) = start else {
+        return Ok(val);
+    };
+    // `["Sun", "Mon"][$day]`: a list literal indexed or combined is an expression too.
+    let data_list = matches!(&val, PropValue::List(items) if !items.iter().any(|i| matches!(i, PropValue::Node(_))));
+    if data_list && matches!(cursor.peek(), Some(Token::LBracket)) {
+        let end = scan_expression_end(raw_line, start);
+        let expr = raw_line[start..end].trim().to_string();
+        cursor.skip_to(end);
+        let owner = line_symbol(raw_line).map_or_else(|| format!("L{line_no}"), str::to_string);
+        let target = format!("__expr_{owner}_{start}");
+        register_compute(arena, &target, expr, line_no);
+        return Ok(PropValue::StatePointer(target));
+    }
+    if !matches!(
+        val,
+        PropValue::String(_)
+            | PropValue::Number(_)
+            | PropValue::StatePointer(_)
+            | PropValue::Bool(_)
+            | PropValue::Null
+    ) {
+        return Ok(val);
+    }
+
+    let bytes = raw_line.as_bytes();
+    let mut expr_start = start;
+    while expr_start > 0 && bytes[expr_start - 1] == b'!' {
+        expr_start -= 1;
+    }
+    let next = cursor.offset();
+    let continues = match cursor.peek() {
+        None | Some(Token::Comma | Token::RParen | Token::RBracket | Token::RBrace) => false,
+        Some(Token::Equals | Token::LParen) => true,
+        Some(Token::Number(_)) if next.is_some_and(|o| bytes.get(o) == Some(&b'-')) => true,
+        Some(_) => has_operator_outside_quotes(&raw_line[start..next.unwrap_or(raw_line.len())]),
+    };
+    if expr_start == start && !continues {
+        return Ok(val);
+    }
+
+    let end = scan_expression_end(raw_line, start);
+    let expr = raw_line[expr_start..end].trim().to_string();
+    cursor.skip_to(end);
+    let owner = line_symbol(raw_line).map_or_else(|| format!("L{line_no}"), str::to_string);
+    let target = format!("__expr_{owner}_{expr_start}");
+    register_compute(arena, &target, expr, line_no);
+    Ok(PropValue::StatePointer(target))
+}
+
+/// True when `s` holds a JS operator character outside string literals.
+fn is_script_statement(line: &str) -> bool {
+    let l = line.trim_start();
+    l.starts_with("@compute") || l.starts_with("@action") || l.starts_with("@every")
+}
+
+/// `.filter(...)`, `&& $x`, `|| []`, `? a : b`: a line that only makes sense after the previous one.
+fn is_chain_continuation(line: &str) -> bool {
+    let mut chars = line.chars();
+    match (chars.next(), chars.next()) {
+        (Some('.'), Some(c)) => c.is_ascii_alphabetic() || c == '.',
+        (Some('&'), Some('&')) | (Some('|'), Some('|')) | (Some('?'), Some('?')) => true,
+        (Some('?' | ':' | '+' | '*'), Some(' ')) => true,
+        _ => false,
+    }
+}
+
+/// `<br>`, `</br>`, `<hr />`: a line that is one HTML tag and nothing else.
+fn is_stray_html_tag(line: &str) -> bool {
+    let Some(inner) = line.strip_prefix('<').and_then(|r| r.strip_suffix('>')) else {
+        return false;
+    };
+    let inner = inner.trim().trim_start_matches('/').trim_end_matches('/').trim();
+    !inner.is_empty() && inner.len() <= 32 && inner.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+}
+
+/// True when `text` calls a catalog widget (`Badge(`): such a list holds children, not data.
+fn calls_widget(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$' || bytes[i - 1] == b'.')) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'(') && resolve_widget_name(&text[start..i]).is_some() {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_operator_outside_quotes(s: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => quote = Some(ch),
+            '+' | '-' | '*' | '/' | '%' | '?' | '<' | '>' | '=' | '!' | '&' | '|' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Byte offset where the argument that starts at `start` ends: the first `,` or closing bracket
+/// at depth 0, outside string literals.
+fn scan_expression_end(raw: &str, start: usize) -> usize {
+    let bytes = raw.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' | b'`' => quote = Some(b),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        return i;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => return i,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The symbol a statement line defines (`kpi_open` in `kpi_open = Stat(...)`).
+fn line_symbol(raw: &str) -> Option<&str> {
+    let (lhs, _) = raw.split_once('=')?;
+    let lhs = lhs.trim();
+    (!lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(lhs)
+}
+
+/// Moves named arguments into the positional slots the renderer reads (`catalog::arg_slots`),
+/// then pours the positional arguments into the slots still free.
+///
+/// `Stat(label: "Open", value: $n)` and `Split(ratio: 0.6, [a, b])` thus build the same nodes as
+/// `Stat("Open", $n)` and `Split(0.6, [a, b])`. A widget without named slot arguments keeps its
+/// arguments unchanged.
+fn bind_named_args(
+    kind: WidgetKind,
+    args: Vec<PropValue>,
+    named: &mut BTreeMap<String, PropValue>,
+) -> Vec<PropValue> {
+    let slots = arg_slots(kind);
+    let mut bound: Vec<Option<PropValue>> = vec![None; slots.len()];
+    let mut any_named = false;
+    for (slot, (name, aliases)) in bound.iter_mut().zip(slots) {
+        let key = std::iter::once(name)
+            .chain(aliases.iter())
+            .find(|k| named.contains_key(**k));
+        if let Some(key) = key {
+            *slot = named.remove(*key);
+            any_named = true;
+        }
+    }
+    if !any_named {
+        return args;
+    }
+
+    let mut positional = args.into_iter().peekable();
+    for slot in bound.iter_mut().filter(|s| s.is_none()) {
+        match positional.next() {
+            Some(v) => *slot = Some(v),
+            None => break,
+        }
+    }
+    let mut out: Vec<PropValue> = bound
+        .into_iter()
+        .map(|s| s.unwrap_or(PropValue::Null))
+        .collect();
+    if positional.peek().is_none() {
+        while matches!(out.last(), Some(PropValue::Null)) {
+            out.pop();
+        }
+    }
+    out.extend(positional);
+    out
 }
 
 fn collect_child_nodes(prop: &PropValue, out: &mut SmallVec<[NodeId; 8]>) {
@@ -731,6 +1303,18 @@ impl<'a> TokenCursor<'a> {
             self.pos += 1;
         }
         t
+    }
+
+    /// Byte offset in the source line of the next token.
+    fn offset(&self) -> Option<usize> {
+        self.tokens.get(self.pos).map(|s| s.offset)
+    }
+
+    /// Skips every token that starts before `end`.
+    fn skip_to(&mut self, end: usize) {
+        while self.offset().is_some_and(|o| o < end) {
+            self.pos += 1;
+        }
     }
 
     fn parse_prop_value(

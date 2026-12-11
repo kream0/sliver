@@ -1,5 +1,5 @@
 use crate::prompt_cache::PromptCacheManager;
-use crate::router::{AiProvider, RouteSelection};
+use crate::router::{AiProvider, ModelTier, RouteSelection};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use genai::Client as GenAiClient;
@@ -32,6 +32,8 @@ pub enum AiStreamPacket {
 }
 
 /// Shared, long-lived HTTP/2 + `rustls` + `genai` transport pool keeping TCP/TLS handshakes warm.
+/// Cloning is cheap: both clients hold their pool behind an `Arc`, so clones share the warm connections.
+#[derive(Clone)]
 pub struct SharedAiTransport {
     http_client: HttpClient,
     genai_client: GenAiClient,
@@ -88,8 +90,14 @@ impl SharedAiTransport {
             .with_options(CacheControl::Ephemeral1h);
 
         let user_body = match existing_dsl {
-            Some(dsl) if !dsl.trim().is_empty() => {
+            Some(dsl) if !dsl.trim().is_empty() && std::env::var("SLIVER_CONTEXT").is_ok_and(|v| v == "transcript") => {
                 format!("Active OpenUI Workspace:\n{dsl}\n\nUser Intent: {user_prompt}")
+            }
+            Some(dsl) if !dsl.trim().is_empty() => {
+                format!(
+                    "<workspace>\nThis block is the exact and complete current workspace. Edit this state only.\n{}\n</workspace>\n<request>{user_prompt}</request>\nAnswer with OpenUI Lang only: re-emit every statement you change or add, with its full new text. A statement you do not re-emit stays as it is. When the change makes the `@meta` title wrong, re-emit `@meta` with a new title.",
+                    dsl.trim_end()
+                )
             }
             _ => user_prompt.to_string(),
         };
@@ -98,7 +106,12 @@ impl SharedAiTransport {
             .append_message(sys_msg)
             .append_message(ChatMessage::user(user_body));
 
-        let chat_opts = ChatOptions::default().with_capture_usage(true);
+        let mut chat_opts = ChatOptions::default().with_capture_usage(true);
+        // DeepSeek models think by default: the fast tier turns it off (an edit must stream
+        // its first line quickly), the deep tier keeps it.
+        if route.provider == AiProvider::DeepSeek && route.tier == ModelTier::Fast {
+            chat_opts = chat_opts.with_reasoning_effort(genai::chat::ReasoningEffort::Zero);
+        }
 
         let t0 = Instant::now();
         let chat_res = self
@@ -135,6 +148,13 @@ impl SharedAiTransport {
                 }
                 ChatStreamEvent::End(end) => {
                     if let Some(usage) = end.captured_usage {
+                        eprintln!(
+                            "SLIVER ai: {} answered: {} prompt tokens ({} cached), {} completion tokens",
+                            route.model_id,
+                            usage.prompt_tokens.unwrap_or(0),
+                            usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens).unwrap_or(0),
+                            usage.completion_tokens.unwrap_or(0),
+                        );
                         if let Some(c) = usage
                             .prompt_tokens_details
                             .as_ref()

@@ -272,6 +272,15 @@ impl UiNode {
         }
     }
 
+    /// State key a control writes: its first argument when that is a `$pointer`, otherwise its
+    /// first bound pointer. (`bound_pointers` is sorted by name, so it can name a label pointer.)
+    pub fn binding(&self) -> Option<&str> {
+        match self.args.first() {
+            Some(PropValue::StatePointer(p)) => Some(p.as_str()),
+            _ => self.bound_pointers.first().map(String::as_str),
+        }
+    }
+
     pub fn named_or_arg(&self, name: &str, positional_idx: usize) -> Option<&PropValue> {
         self.named_props
             .get(name)
@@ -336,6 +345,46 @@ pub struct WorkspaceMeta {
     pub requested_capabilities: Vec<String>,
 }
 
+/// `@source name = { url: "https://...{$key}...", every: 300, pick: "data.items", headers: {...} }`.
+/// The host fetches the URL (HTTPS GET, JSON), stores the picked part in `$name`, and keeps
+/// `$name_status` ("waiting", "loading", "ok", "error"), `$name_error` and `$name_updated` (time of
+/// the last good read) up to date.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceDef {
+    pub name: String,
+    /// `{$key}` placeholders take state values; `{secret:name}` is refused in the URL.
+    pub url: String,
+    /// Seconds between refreshes; `None` fetches once (and again when a placeholder value changes).
+    pub every_secs: Option<u64>,
+    /// Dotted path into the JSON answer (`data.items`, `results.0`).
+    pub pick: Option<String>,
+    /// Header values may hold `{secret:name}`, filled by the host from an `@input` secret.
+    pub headers: BTreeMap<String, String>,
+    /// A local file the user chooses instead of a URL: the expected format (`"csv"`, `"json"`, `"any"`).
+    #[serde(default)]
+    pub file: Option<String>,
+    /// What the host shows when it asks for the file (`"Bank export (CSV)"`).
+    #[serde(default)]
+    pub label: Option<String>,
+    pub line: usize,
+}
+
+/// `@input name = { label: "City", placeholder: "Paris", help: "...", secret: false, optional: false }`.
+/// A plain input is a state key the host asks for while it is empty. A secret (`secret: true`,
+/// `host: "api.example.com"`) never enters the state: the host keeps it and sends it only in the
+/// headers of requests to that host.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InputDef {
+    pub name: String,
+    pub label: String,
+    pub placeholder: Option<String>,
+    pub help: Option<String>,
+    pub secret: bool,
+    pub host: Option<String>,
+    pub optional: bool,
+    pub line: usize,
+}
+
 /// Severity of a non-fatal streaming parser diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagnosticSeverity {
@@ -364,10 +413,23 @@ pub struct UiTreeArena {
     pub compute_by_target: BTreeMap<String, ComputeId>,
     pub actions: SlotMap<ActionId, ActionDef>,
     pub action_by_name: BTreeMap<String, ActionId>,
+    /// `@every <ms> = <script>` timers: action name -> interval in milliseconds.
+    #[serde(default)]
+    pub timers: BTreeMap<String, u64>,
+    /// `@source name = { url: ... }` HTTPS JSON sources that fill `$name`.
+    #[serde(default)]
+    pub sources: BTreeMap<String, SourceDef>,
+    /// `@input name = { label: ... }` values the host asks the user for.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, InputDef>,
     pub meta: WorkspaceMeta,
     pub diagnostics: Vec<ParseDiagnostic>,
     pub committed_lines: usize,
     pub revision: u64,
+    /// The text of every committed statement, in commit order (later ones override earlier
+    /// ones by name). `canonical_source` folds it into one statement per name.
+    #[serde(default)]
+    pub statements: Vec<String>,
 }
 
 impl Default for UiTreeArena {
@@ -387,11 +449,22 @@ impl UiTreeArena {
             compute_by_target: BTreeMap::new(),
             actions: SlotMap::with_key(),
             action_by_name: BTreeMap::new(),
+            timers: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            inputs: BTreeMap::new(),
             meta: WorkspaceMeta::default(),
             diagnostics: Vec::new(),
             committed_lines: 0,
             revision: 0,
+            statements: Vec::new(),
         }
+    }
+
+    /// The workspace as it stands: one statement per name, with its latest text. Built from the
+    /// statement texts only, never from the runtime state, so no loaded data or typed value
+    /// enters it.
+    pub fn canonical_source(&self) -> String {
+        crate::fold::fold_statements(&self.statements)
     }
 
     /// Returns count of unresolved forward-referenced symbols still waiting on streamed lines.

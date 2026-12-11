@@ -218,11 +218,14 @@ impl WgpuVectorRenderer {
 
     /// Encodes the two hardware-scissor-separated GPU passes (Guest Workspace + Non-Spoofable Host Chrome)
     /// onto any `wgpu::TextureView` (window swapchain, DRM scanout surface, or offscreen texture).
+    /// `width` and `height` are the target's physical pixels; the scene is in logical pixels,
+    /// `scale` physical pixels each (2.0 on a Retina display, 1.0 offscreen).
     pub fn render_to_view(
         &mut self,
         target_view: &wgpu::TextureView,
         width: u32,
         height: u32,
+        scale: f32,
         atlas: &mut GlyphAtlas,
         scene: &CompiledGpuScene,
     ) {
@@ -252,8 +255,9 @@ impl WgpuVectorRenderer {
         self.queue.write_buffer(
             &self.uniform_buf,
             0,
+            // The shader maps logical pixels to clip space: the GPU scales the scene up to the target.
             bytemuck::bytes_of(&ViewportUniform {
-                screen_size: [width as f32, height as f32],
+                screen_size: [width as f32 / scale, height as f32 / scale],
                 _pad: [0.0, 0.0],
             }),
         );
@@ -314,7 +318,8 @@ impl WgpuVectorRenderer {
             rpass.set_vertex_buffer(0, self.instance_buf.slice(..));
 
             // Hardware Scissor Pass 1: Guest Generated Workspace (physically unable to paint over Host Bar!)
-            let chrome_y = (TRUSTED_CHROME_HEIGHT as u32).min(height);
+            // The scissor works in physical pixels of the target.
+            let chrome_y = ((TRUSTED_CHROME_HEIGHT * scale).round() as u32).min(height);
             if guest_len > 0 && height > chrome_y {
                 rpass.set_scissor_rect(0, chrome_y, width, height - chrome_y);
                 rpass.draw(0..6, 0..(guest_len as u32));
@@ -355,7 +360,7 @@ impl WgpuVectorRenderer {
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.render_to_view(&view, width, height, atlas, scene);
+        self.render_to_view(&view, width, height, 1.0, atlas, scene);
 
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded_bpr = width * 4;

@@ -67,7 +67,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::Title,
         name: "Title",
         category: "typography",
-        signature: "Title(text: str|$ptr, level?: 1..4)",
+        signature: "Title(text: str|$ptr, level?: 1..4, size?: px)",
         a11y_role: "Heading",
         summary: "High-contrast shaped section or workspace heading",
     },
@@ -75,7 +75,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::Text,
         name: "Text",
         category: "typography",
-        signature: "Text(text: str|$ptr, tone?: \"default\"|\"muted\"|\"mono\"|\"accent\")",
+        signature: "Text(text: str|$ptr, tone?: \"default\"|\"muted\"|\"mono\"|\"accent\", size?: px)",
         a11y_role: "Label",
         summary: "Reactive body, caption, or monospace text run",
     },
@@ -107,7 +107,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::Button,
         name: "Button",
         category: "control",
-        signature: "Button(label: str, action?: @action_name, variant?: \"primary\"|\"ghost\"|\"danger\")",
+        signature: "Button(label: str, action?: @action_name, variant?: \"primary\"|\"ghost\"|\"danger\"|\"success\"|\"warning\", color?: css_color)",
         a11y_role: "Button",
         summary: "Interactive button triggering local @action or gated MCP tool",
     },
@@ -163,7 +163,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::Stat,
         name: "Stat",
         category: "telemetry",
-        signature: "Stat(label: str, value: str|num|$ptr, delta?: str)",
+        signature: "Stat(label: str, value: str|num|$ptr, delta?: str, size?: px)",
         a11y_role: "Group",
         summary: "KPI metric tile with trend delta badge",
     },
@@ -179,9 +179,10 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::Chart,
         name: "Chart",
         category: "telemetry",
-        signature: "Chart(kind: \"line\"|\"area\"|\"bar\", series: $ptr|[...], title?: str)",
+        signature: "Chart(kind: \"line\"|\"area\"|\"bar\", series: $ptr|[...], title?: str, labels?: $ptr|[str])",
         a11y_role: "GraphicsObject",
-        summary: "Native GPU vector chart with anti-aliased polylines, area fills, and bars",
+        summary: "Line, area or bar chart. `series` is a number list, a list of number lists, `[{name, data: [numbers]}]` \
+(named series get a legend) or records `[{day: \"Mon\", value: 3}]`; `labels` names the x points",
     },
     WidgetSpec {
         kind: WidgetKind::Sparkline,
@@ -195,9 +196,9 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::Canvas2D,
         name: "Canvas2D",
         category: "telemetry",
-        signature: "Canvas2D(commands: $ptr|[...], height?: num)",
+        signature: "Canvas2D(commands: $ptr, height?: num, view?: [w, h], on_drag?: @action, on_wheel?: @action, on_click?: @action, caption?: str)",
         a11y_role: "Canvas",
-        summary: "Declarative 2D GPU vector scene surface for gauges, topologies, and diagrams",
+        summary: "Vector drawing surface (see the Canvas2D section): diagrams, gauges, maps, 2D and 3D scenes the mouse can drive",
     },
     WidgetSpec {
         kind: WidgetKind::Markdown,
@@ -219,7 +220,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 30] = [
         kind: WidgetKind::CommandBar,
         name: "CommandBar",
         category: "content",
-        signature: "CommandBar(binding: $ptr, placeholder?: str, shortcut?: str)",
+        signature: "CommandBar(binding: $ptr, placeholder?: str)",
         a11y_role: "Search",
         summary: "Quick-dispatch intent bar with shortcut hints",
     },
@@ -366,6 +367,67 @@ impl A2UiCatalogManifest {
     }
 }
 
+/// One positional argument slot of a widget: its canonical name and the other names a model may use for it.
+pub type ArgSlot = (&'static str, &'static [&'static str]);
+
+/// Positional argument slots of each widget, in the order the layout engine and the renderer read
+/// `UiNode::args`. The parser moves a named argument (`label: "Open"`) into its slot so that
+/// `Stat(label: "Open", value: $n)` and `Stat("Open", $n)` build the same node.
+///
+/// Arguments the renderer reads by name only (`dir`, `gap`, `pad`, `title` of a chart, `caption`,
+/// `subtitle`, `accent`) have no slot and stay in `named_props`.
+pub fn arg_slots(kind: WidgetKind) -> &'static [ArgSlot] {
+    const CHILDREN: ArgSlot = ("children", &["items", "content", "child", "body"]);
+    const BINDING: ArgSlot = ("binding", &["value", "bind", "state", "model"]);
+    match kind {
+        WidgetKind::Stack => &[CHILDREN],
+        WidgetKind::Grid => &[("cols", &["columns"]), CHILDREN],
+        WidgetKind::Split => &[("ratio", &["split", "position"]), ("panes", &["children", "items"])],
+        WidgetKind::Tabs => &[
+            ("labels", &["tabs", "titles"]),
+            ("panels", &["children", "content", "views"]),
+            ("active", &["value", "selected", "binding"]),
+        ],
+        WidgetKind::Scroll => &[("child", &["children", "content", "body"]), ("max_h", &["height", "max_height"])],
+        WidgetKind::Card => &[("title", &["label", "header"]), CHILDREN],
+        WidgetKind::Title => &[("text", &["value", "content", "label", "title"]), ("level", &["size"])],
+        WidgetKind::Text => &[("text", &["value", "content", "label"]), ("tone", &["variant", "style"])],
+        WidgetKind::Badge => &[("label", &["text", "value"]), ("tone", &["variant", "color"])],
+        WidgetKind::Spacer => &[("size", &["height", "width", "h", "w"])],
+        WidgetKind::Button => &[
+            ("label", &["text", "title"]),
+            ("action", &["on_click", "onClick", "onclick", "on_press", "onPress"]),
+            ("variant", &["tone", "kind", "style"]),
+        ],
+        WidgetKind::Input | WidgetKind::CommandBar => {
+            &[BINDING, ("placeholder", &["hint", "label"]), ("shortcut", &["hotkey"])]
+        }
+        WidgetKind::Slider => &[BINDING, ("min", &[]), ("max", &[]), ("label", &["title"])],
+        WidgetKind::Toggle | WidgetKind::Checkbox => &[BINDING, ("label", &["text", "title"])],
+        WidgetKind::Select => &[BINDING, ("options", &["items", "choices"])],
+        WidgetKind::Progress => &[("value", &["progress", "percent"]), ("max", &[]), ("label", &["title"])],
+        WidgetKind::Stat => &[("label", &["title", "name"]), ("value", &[]), ("delta", &["change", "trend", "hint"])],
+        WidgetKind::VirtualTable => &[
+            ("rows", &["data", "items"]),
+            ("columns", &["cols", "headers"]),
+            ("row_h", &["row_height"]),
+        ],
+        WidgetKind::Chart => &[("kind", &["type"]), ("series", &["data", "values", "points"])],
+        WidgetKind::Sparkline => &[("points", &["data", "values", "series"]), ("color", &[])],
+        WidgetKind::Canvas2D => &[("commands", &["points", "data"]), ("height", &["h"])],
+        WidgetKind::MediaView => &[("source", &["src", "url"]), ("height", &["h"])],
+        WidgetKind::Markdown => &[("content", &["text", "source", "md"])],
+        WidgetKind::CodeView => &[("code", &["content", "source", "text"]), ("lang", &["language"])],
+        WidgetKind::List => &[
+            ("items", &["data", "options"]),
+            ("on_select", &["onSelect", "on_click", "onClick", "action"]),
+        ],
+        WidgetKind::Tree => &[("nodes", &["items", "data"])],
+        WidgetKind::Avatar => &[("name", &["label", "text"]), ("status", &[])],
+        _ => &[],
+    }
+}
+
 /// Generates the byte-for-byte deterministic, immutable system prompt prefix for 90% cloud KV-cache hits.
 pub fn frozen_system_prompt_prefix() -> String {
     let mut out = String::with_capacity(4096);
@@ -373,12 +435,94 @@ pub fn frozen_system_prompt_prefix() -> String {
         "You are SLIVER UI Synthesizer. Emit ONLY streaming OpenUI Lang (A2UI v1.0 dialect). \
 Never wrap in markdown fences or prose. Every line MUST commit independently on `\\n`.\n\n\
 ## Grammar\n\
-1. `@meta { title: \"...\", capabilities: [\"...\"] }` (optional workspace header)\n\
-2. `@state { key: initial_value, ... }` (reactive local state store)\n\
-3. `ident = Widget(pos_args..., key: named_val)` (`root` is the entry node; forward refs allowed)\n\
-4. `@compute target = <JS arrow/filter/map/math expression over state keys>` (0-API-call <1ms reactivity)\n\
+1. `@meta { title: \"...\", capabilities: [\"...\"] }` (workspace header; the title names the window)\n\
+2. `@state { key: initial_value, ... }` (local state, one line)\n\
+3. `ident = Widget(args..., key: value)` (`root` is the entry node; forward refs allowed)\n\
+4. `@compute target = <JS expression over state keys>` (recomputed when a key it reads changes)\n\
 5. `@action name(params) = <JS state mutation | mcp://server/tool(json) | wasm://mod/fn(json)>`\n\
-6. State pointers use `$key` (e.g. `$query`, `$filtered_rows`).\n\n\
+6. `@every <ms> = <JS state mutation>` (runs again every <ms> while the window is open: animation, clocks; \
+one `@every` per interval, with all its work in one script)\n\
+6b. `@source name = { url: \"https://...\", pick?: \"path\", every?: seconds }` or `{ file: \"csv\", label: \"...\" }` (real data, see Data sources)\n\
+6c. `@input key = { label: \"...\", placeholder?: \"...\", help?: \"...\", secret?: true, host?: \"api.host\" }` (a value the user must give)\n\
+7. State pointers use `$key` (e.g. `$query`, `$filtered_rows`).\n\
+8. A `@compute`, `@action` or `@state` may span several lines while its brackets are open.\n\n\
+## Rules\n\
+- Build only what the request needs. Every element shows the user's data or lets the user act on it.\n\
+- No decorative or marketing text, no taglines, no footer, no claims about speed, GPU or API calls.\n\
+- No invented trends (`+2 vs last week`): a `delta` must come from a `@compute` over `@state`.\n\
+- When the request needs records, names no real source and gives none, put realistic sample data in `@state` (5 to 12 records).\n\
+- When the request is about real or personal data (an API, a feed, prices, weather, the user's file or account), \
+declare a `@source` and never invent that data.\n\
+- Every control must do something: a toggle that should animate needs an `@every` timer that reads it.\n\
+- Every `$pointer` a widget reads is a key of `@state` or the target of a `@compute`.\n\
+- Derive values with `@compute` (`@compute open_ct = $tasks.filter(t => !t.done).length`), not with paths like `$tasks.length`.\n\
+- In `@compute` and `@action`, write state keys as `$key`. An action assigns with `$key = value`.\n\
+- `@action pick(item) = ...` on `List(items: ..., on_select: @pick)` receives the clicked item.\n\
+- A widget argument is a literal, a `$pointer`, a `[list]`, a nested widget or a short JS expression (`$done_ct + \" done\"`).\n\
+- `Stack(children: [...], dir: \"row\")` makes a toolbar of buttons, badges and inputs.\n\
+- Show or hide any widget with `visible: <condition>` (`Badge(label: $err, tone: \"err\", visible: $feed_status == \"error\")`). \
+An argument cannot choose between widgets: `cond ? A(...) : B(...)` does not parse.\n\
+- A `@compute` written as a function is a helper that other computes and actions call: `@compute fmt = (n) => n.toFixed(2) + \" €\"`, then `$fmt($total)`. \
+JavaScript never builds widgets: `$items.map(t => Stack(...))` does not work. Give the data to `List(items: $rows, on_select: pick)` \
+or `VirtualTable(rows: $rows, columns: [...], on_select: pick)`, which draw one row per item. \
+Every other value is JSON: a Date becomes a string, so keep times as numbers (`Date.now()`) and call `new Date($t)` where you format them.\n\
+- The window is about 1440x850 px and does not scroll: keep the interface on one screen.\n\n\
+## Example\n\
+@meta { title: \"Reading list\" }\n\
+@state { books: [{ title: \"Dune\", author: \"Herbert\", done: false }, { title: \"Emma\", author: \"Austen\", done: true }, { title: \"Ulysses\", author: \"Joyce\", done: false }], query: \"\" }\n\
+@compute shown = $books.filter(b => b.title.toLowerCase().includes($query.toLowerCase()))\n\
+@compute rows = $shown.map(b => [b.title, b.author, b.done ? \"read\" : \"to read\"])\n\
+@compute done_ct = $books.filter(b => b.done).length\n\
+@compute total = $books.length\n\
+@action markAllRead() = $books = $books.map(b => ({ ...b, done: true }))\n\
+root = Stack(children: [toolbar, stats, VirtualTable(rows: $rows, columns: [\"Title\", \"Author\", \"Status\"])], gap: 12)\n\
+toolbar = Stack(children: [Input(binding: $query, placeholder: \"Filter by title\"), Button(\"Mark all read\", @markAllRead, \"primary\")], dir: \"row\", gap: 8)\n\
+stats = Grid(cols: 2, children: [Stat(label: \"Books\", value: $total), Stat(label: \"Read\", value: $done_ct)], gap: 12)\n\n\
+## Data sources and missing data\n\
+- `@source rates = { url: \"https://api.frankfurter.app/latest?from={$base}\", pick: \"rates\", every: 600 }`: the host reads the URL \
+(HTTPS GET, JSON or CSV) and puts the picked part in `$rates`. `{$key}` inserts a state value; the read waits until it is not empty. \
+`url` is one string literal; when it varies more, build it in a `@compute` and write `url: $full_url`. \
+`{$key}` inserts one URL-encoded value, so write each query parameter in the template (`latitude={$lat}&longitude={$lon}`), \
+never a fragment such as `{$query}` holding `a=1&b=2`. Use the parameter names the API documents.\n\
+- `@source tx = { file: \"csv\", label: \"Bank export (CSV)\" }`: the user chooses a local file (CSV becomes a list of records).\n\
+- `@input base = { label: \"Base currency\", placeholder: \"EUR\" }`: the host asks the user for it while it is empty. \
+Do not build your own form for an `@input`.\n\
+- Keys: `@input gh = { label: \"GitHub token\", secret: true, host: \"api.github.com\" }`, used only in a header: \
+`@source repos = { url: \"https://api.github.com/user/repos\", headers: { Authorization: \"Bearer {secret:gh}\" } }`. \
+A secret never goes in a URL or in `@state`; the generated interface cannot read it.\n\
+- Prefer public APIs that need no key; the user approves each host once.\n\
+- The host keeps `$name_status` (\"waiting\", \"loading\", \"ok\", \"error\"), `$name_error`, `$name_updated` (the local time of the last read as display text, like \"14:05:09\": show it as it is) \
+and `$name_updated_ms` (the same time in epoch milliseconds, 0 before the first read). \
+Show the status and the error near the data. Computes must accept `null` before the data arrives: `($tx || []).filter(...)`.\n\n\
+## Canvas2D: drawings, diagrams, 2D and 3D scenes\n\
+- `Canvas2D(commands: $scene, height: 460, view: [800, 460], on_drag: @orbit, on_wheel: @zoom_by, on_click: @pick)`.\n\
+- `view: [w, h]` is the coordinate box of the commands, scaled to fit the widget; y grows downward.\n\
+- Commands are objects: `{type: \"line\", x1, y1, x2, y2}`, `{type: \"polyline\", points: [[x, y], ...], closed?}`, \
+`{type: \"circle\", x, y, r}`, `{type: \"ellipse\", x, y, rx, ry}`, `{type: \"arc\", x, y, r, start, end}` (radians), \
+`{type: \"rect\", x, y, w, h}`, `{type: \"text\", x, y, text, size?, align?}`. \
+Style keys: `stroke`, `fill` (CSS colors), `lineWidth` (screen pixels), `opacity`. Only rect and circle can be filled.\n\
+- Build `commands` in a `@compute` from state; the scene changes when the state changes.\n\
+- `on_drag` receives `{x, y, dx, dy}` in view units, `on_wheel` receives `{x, y, delta}` (delta > 0 zooms in), `on_click` receives `{x, y}`.\n\
+- 3D: keep the angles in `@state`; the `@compute` rotates each 3D point, projects it with perspective and draws edges as lines, \
+back edges dimmer. Mouse rotation is an `on_drag` action that adds `dx` and `dy` to the angles.\n\
+- 3D axes: y points up. The projection subtracts y (`230 - y * s`), so \"on top of\" means a larger y and shows higher on screen.\n\
+- Size the drawing to fill most of its view box, and give the canvas the free height of the window.\n\n\
+## Example: 3D object rotated with the mouse\n\
+@meta { title: \"Cube viewer\" }\n\
+@state { yaw: 0.6, pitch: 0.4, zoom: 1, spin: false }\n\
+@compute scene = (() => {\n\
+  const cy = Math.cos($yaw), sy = Math.sin($yaw), cp = Math.cos($pitch), sp = Math.sin($pitch);\n\
+  const proj = ([x, y, z]) => { const x1 = x * cy + z * sy, z1 = z * cy - x * sy; const y2 = y * cp + z1 * sp, z2 = z1 * cp - y * sp; const s = 400 * $zoom / (4 + z2); return [400 + x1 * s, 230 - y2 * s, z2]; };\n\
+  const v = [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]].map(proj);\n\
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];\n\
+  return edges.map(([a, b]) => ({ type: \"line\", x1: v[a][0], y1: v[a][1], x2: v[b][0], y2: v[b][1], lineWidth: 2, stroke: v[a][2] + v[b][2] > 0 ? \"#33507a\" : \"#5cc8ff\" }));\n\
+})()\n\
+@action orbit(e) = $yaw = $yaw + e.dx * 0.01, $pitch = Math.max(-1.5, Math.min(1.5, $pitch + e.dy * 0.01))\n\
+@action zoom_by(e) = $zoom = Math.max(0.3, Math.min(4, $zoom * (1 + e.delta * 0.002)))\n\
+@action reset() = $yaw = 0.6, $pitch = 0.4, $zoom = 1\n\
+@every 33 = if ($spin) $yaw = $yaw + 0.02\n\
+root = Stack(children: [toolbar, Canvas2D(commands: $scene, height: 460, view: [800, 460], on_drag: @orbit, on_wheel: @zoom_by)], gap: 12)\n\
+toolbar = Stack(children: [Toggle(binding: $spin, label: \"Auto-rotate\"), Slider(binding: $zoom, min: 0.3, max: 4, label: \"Zoom\"), Button(\"Reset view\", @reset, \"ghost\")], dir: \"row\", gap: 12)\n\n\
 ## Strict 30-Primitive Native GPU Catalog\n",
     );
     for spec in &NATIVE_CATALOG {

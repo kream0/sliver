@@ -6,7 +6,8 @@ pub mod state;
 pub use events::{EventBus, UiEvent};
 pub use security::{
     AuditEntry, CapabilityBroker, CapabilityDecision, CapabilityRequest, CapabilityTier,
-    HostSecretVault, PendingCapabilityModal, PortalGrant, TrustedHostChromeState,
+    HostSecretVault, PendingCapabilityModal, PortalGrant, ScopedSecrets, SetupField,
+    HistoryCard, HistoryPanel, SetupFieldKind, SetupPanel, TrustedHostChromeState, url_host,
 };
 pub use snapshot::{AppSnapshotSummary, RestoredSnapshot, SnapshotStore};
 pub use state::{ReactiveStateStore, StateMutationPlan};
@@ -27,6 +28,11 @@ pub struct HostCore {
     pub chrome: TrustedHostChromeState,
     pub snapshots: SnapshotStore,
     pub dsl_transcript: String,
+    /// Last error of each failing `@compute`, by target. The host shows them and sends them
+    /// (without state values) to the model for one repair round.
+    pub compute_errors: std::collections::BTreeMap<String, String>,
+    /// Secrets typed for `@input` secrets, each bound to one host (see [`ScopedSecrets`]).
+    pub source_secrets: ScopedSecrets,
 }
 
 impl HostCore {
@@ -40,6 +46,8 @@ impl HostCore {
             chrome: TrustedHostChromeState::default(),
             snapshots: SnapshotStore::open_in_memory()?,
             dsl_transcript: String::new(),
+            compute_errors: std::collections::BTreeMap::new(),
+            source_secrets: ScopedSecrets::default(),
         })
     }
 
@@ -53,6 +61,8 @@ impl HostCore {
             chrome: TrustedHostChromeState::default(),
             snapshots: SnapshotStore::open(db_path)?,
             dsl_transcript: String::new(),
+            compute_errors: std::collections::BTreeMap::new(),
+            source_secrets: ScopedSecrets::default(),
         })
     }
 
@@ -73,6 +83,10 @@ impl HostCore {
     }
 
     pub fn finalize_stream(&mut self) -> Vec<LinePatch> {
+        // The next stream (an evolve or repair round) starts on a new line of the transcript.
+        if !self.dsl_transcript.is_empty() && !self.dsl_transcript.ends_with('\n') {
+            self.dsl_transcript.push('\n');
+        }
         let patches = self.parser.flush_eof();
         self.sync_after_patches(&patches);
         self.chrome.stream_active = false;
