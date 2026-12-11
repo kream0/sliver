@@ -67,6 +67,60 @@ layout(location = 0) out vec4 sliverOut;
 #define iZoom sliverView.z
 ";
 
+const PRELUDE_LIBRARY: &str = r"float slSphere(vec3 p, float r) { return length(p) - r; }
+float slBox(vec3 p, vec3 halfSize) { vec3 q = abs(p) - halfSize; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0); }
+float slRoundBox(vec3 p, vec3 halfSize, float r) { return slBox(p, halfSize - vec3(r)) - r; }
+float slTorus(vec3 p, float ring, float tube) { vec2 q = vec2(length(p.xz) - ring, p.y); return length(q) - tube; }
+float slCylinder(vec3 p, float halfHeight, float r) { vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, halfHeight); return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)); }
+float slCapsule(vec3 p, vec3 a, vec3 b, float r) { vec3 pa = p - a; vec3 ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0); return length(pa - ba * h) - r; }
+float slOctahedron(vec3 p, float s) { p = abs(p); return (p.x + p.y + p.z - s) * 0.57735027; }
+float slUnitPyramid(vec3 p, float h) {
+    float m2 = h * h + 0.25;
+    p.xz = abs(p.xz);
+    if (p.z > p.x) { p.xz = p.zx; }
+    p.xz -= vec2(0.5);
+    vec3 q = vec3(p.z, h * p.y - 0.5 * p.x, h * p.x + 0.5 * p.y);
+    float s = max(-q.x, 0.0);
+    float t = clamp((q.y - 0.5 * p.z) / (m2 + 0.25), 0.0, 1.0);
+    float a = m2 * (q.x + s) * (q.x + s) + q.y * q.y;
+    float b = m2 * (q.x + 0.5 * t) * (q.x + 0.5 * t) + (q.y - m2 * t) * (q.y - m2 * t);
+    float d2 = min(q.y, -q.x * m2 - q.y * 0.5) > 0.0 ? 0.0 : min(a, b);
+    return sqrt((d2 + q.z * q.z) / m2) * sign(max(q.z, -p.y));
+}
+float slPyramid(vec3 p, float halfBase, float height) { float s = 2.0 * halfBase; return slUnitPyramid(p / s, height / s) * s; }
+float slCone(vec3 p, float r, float height) {
+    vec2 q = vec2(length(p.xz), p.y - 0.5 * height);
+    float h = 0.5 * height;
+    vec2 k1 = vec2(0.0, h);
+    vec2 k2 = vec2(-r, 2.0 * h);
+    vec2 ca = vec2(q.x - min(q.x, q.y < 0.0 ? r : 0.0), abs(q.y) - h);
+    vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    float sg = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
+    return sg * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+float slSmoothUnion(float a, float b, float k) { float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0); return mix(b, a, h) - k * h * (1.0 - h); }
+mat2 slRot(float a) { float c = cos(a); float s = sin(a); return mat2(c, s, -s, c); }
+float slHash(vec3 p) { p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float slNoise(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(slHash(i), slHash(i + vec3(1.0, 0.0, 0.0)), f.x), mix(slHash(i + vec3(0.0, 1.0, 0.0)), slHash(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+               mix(mix(slHash(i + vec3(0.0, 0.0, 1.0)), slHash(i + vec3(1.0, 0.0, 1.0)), f.x), mix(slHash(i + vec3(0.0, 1.0, 1.0)), slHash(i + vec3(1.0)), f.x), f.y), f.z);
+}
+float slFbm(vec3 p) { float v = 0.0; float a = 0.5; for (int i = 0; i < 5; i++) { v += a * slNoise(p); p = p * 2.02 + vec3(1.7, 9.2, 3.1); a *= 0.5; } return v; }
+void slOrbitCamera(vec2 fragCoord, vec3 target, float dist, out vec3 ro, out vec3 rd) {
+    float yaw = 0.6 + iDrag.x * 0.01;
+    float pitch = clamp(0.4 + iDrag.y * 0.01, -1.4, 1.4);
+    ro = target + vec3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw)) * (dist / iZoom);
+    vec3 fw = normalize(target - ro);
+    vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));
+    vec3 up = cross(rt, fw);
+    vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;
+    rd = normalize(uv.x * rt + uv.y * up + 1.6 * fw);
+}
+";
+
 const PRELUDE_MAIN: &str = r"
 void main() {
     vec2 fragCoord = vec2(gl_FragCoord.x - sliverOrigin.x, sliverOrigin.y + sliverResolution.y - gl_FragCoord.y);
@@ -96,7 +150,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 fn prelude(iface: &ShaderInterface) -> String {
-    let mut p = PRELUDE_HEAD.to_string();
+    let mut p = format!("{PRELUDE_HEAD}{PRELUDE_LIBRARY}");
     for (i, name) in iface.values.iter().enumerate().take(MAX_VALUES) {
         p.push_str(&format!("float {name}() {{ return sliverValues[{}][{}]; }}\n", i / 4, i % 4));
     }
@@ -280,7 +334,9 @@ pub fn emit_shader_widget(
         Some(def) => compile(&def.code, &iface).map(|m| (m, source_key(&def.code, &iface))),
         None => Err(format!("no `@shader {name}`")),
     };
-    let reads_pointer = shaders.get(&name).is_some_and(|d| ["iMouse", "iDrag", "iZoom"].iter().any(|k| d.code.contains(k)));
+    let reads_pointer = shaders
+        .get(&name)
+        .is_some_and(|d| ["iMouse", "iDrag", "iZoom", "slOrbitCamera"].iter().any(|k| d.code.contains(k)));
     let (module, key) = match compiled {
         Ok(ok) => ok,
         Err(e) => {
@@ -462,6 +518,23 @@ mod tests {
         let prompt = sliver_ui_dsl::frozen_system_prompt_prefix();
         let start = prompt.find("@shader scene = \"\"\"\n").expect("example shader") + "@shader scene = \"\"\"\n".len();
         let code = &prompt[start..start + prompt[start..].find("\"\"\"").unwrap()];
+        assert!(compile(code, &ShaderInterface::default()).is_ok(), "{:?}", compile(code, &ShaderInterface::default()).err());
+    }
+
+    #[test]
+    fn every_helper_compiles_from_the_models_code() {
+        let code = "float map(vec3 p) {\n\
+            float d = slPyramid(p, 1.0, 1.4) + slCone(p, 0.5, 1.2) + slTorus(p, 0.5, 0.1) + slCylinder(p, 0.4, 0.3);\n\
+            d += slCapsule(p, vec3(0.0), vec3(1.0), 0.2) + slOctahedron(p, 0.5) + slRoundBox(p, vec3(0.3), 0.05);\n\
+            p.xz = slRot(0.5) * p.xz;\n\
+            return slSmoothUnion(d, slSphere(p, 0.5 + slFbm(p) + slNoise(p)), 0.2) + slBox(p, vec3(0.3));\n\
+        }\n\
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
+            vec3 ro;\n\
+            vec3 rd;\n\
+            slOrbitCamera(fragCoord, vec3(0.0), 5.0, ro, rd);\n\
+            fragColor = vec4(vec3(map(ro + rd)), 1.0);\n\
+        }";
         assert!(compile(code, &ShaderInterface::default()).is_ok(), "{:?}", compile(code, &ShaderInterface::default()).err());
     }
 

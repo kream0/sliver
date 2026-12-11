@@ -526,7 +526,8 @@ Show the status and the error near the data. Computes must accept `null` before 
 - Write Shadertoy GLSL: `void mainImage(out vec4 fragColor, in vec2 fragCoord)`, with `fragCoord` in pixels from the bottom left of the widget. Built in: `iResolution` (vec3, pixels), `iTime` (seconds), `iMouse` (vec4: x, y in pixels, z is 1 while the button is down), `iDrag` (vec2: pixels dragged since the start, x right, y up), `iZoom` (float, 1 at the start, the wheel changes it). No textures, no `iChannel`, no `#version`, no `uniform` or `in`/`out` declarations.\n\
 - GLSL is strict: write floats with a dot (`1.0`), convert ints (`float(i)`), define a function before you call it, give every loop a constant bound (128 steps at most) and `break` early.\n\
 - Mouse: rotate a 3D camera with `iDrag` and move it closer with `iZoom`; y points up in 3D. Draw 3D with signed distance functions and raymarching, with light and shading, so solids look solid.\n\
-- Frame the scene: aim the camera at the center of the objects and set its distance so they all fit in the box with a margin. Frame it again after every change.\n\
+- Built-in GLSL helpers, tested: call them, never write your own version. Shapes are centered on `p = 0` unless said: `slSphere(p, r)`, `slBox(p, halfSize)`, `slRoundBox(p, halfSize, r)`, `slTorus(p, ring, tube)` (flat in xz), `slCylinder(p, halfHeight, r)` (along y), `slCapsule(p, a, b, r)`, `slOctahedron(p, s)`, `slPyramid(p, halfBase, height)` and `slCone(p, r, height)` (base on y = 0, tip at y = height). `slSmoothUnion(a, b, k)`, `slRot(angle)` (`p.xz = slRot(a) * p.xz`), `slNoise(p)` and `slFbm(p)` (0 to 1, for organic shapes). `slOrbitCamera(fragCoord, target, distance, ro, rd)` gives the ray of a camera that the mouse turns around `target` and the wheel moves closer. Move a shape by its argument: `slBox(p - vec3(0.0, 1.2, 0.0), vec3(0.3))`.\n\
+- Frame the scene: aim the camera (`target`) at the center of the objects and set its distance so they all fit in the box with a margin. Frame it again after every change.\n\
 - One object is one distance function at its own position. Repeat it with `fract` or `mod` only when the user asks for many copies.\n\
 - Shadows: start the shadow ray at `p + n * 0.02` and march toward the light. A ray that starts inside the surface or goes away from the light makes everything black.\n\
 - Data that changes (`cpu()`, a series) can drive size, speed, color, branching or turbulence: the visual moves when the data moves.\n\
@@ -536,22 +537,16 @@ Show the status and the error near the data. Computes must accept `null` before 
 ## Example: 3D object rotated with the mouse\n\
 @meta { title: \"Cube viewer\" }\n\
 @shader scene = \"\"\"\n\
-float sdBox(vec3 p, vec3 b) { vec3 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0); }\n\
-float map(vec3 p) { return sdBox(p, vec3(0.8)) - 0.05; }\n\
+float map(vec3 p) { return slRoundBox(p, vec3(0.8), 0.05); }\n\
 vec3 normalAt(vec3 p) {\n\
     vec2 e = vec2(0.001, 0.0);\n\
     return normalize(vec3(map(p + e.xyy) - map(p - e.xyy), map(p + e.yxy) - map(p - e.yxy), map(p + e.yyx) - map(p - e.yyx)));\n\
 }\n\
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
-    vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;\n\
-    float yaw = 0.6 + iDrag.x * 0.01;\n\
-    float pitch = clamp(0.4 + iDrag.y * 0.01, -1.4, 1.4);\n\
-    vec3 ro = vec3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw)) * (5.5 / iZoom);\n\
-    vec3 fw = normalize(-ro);\n\
-    vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));\n\
-    vec3 up = cross(rt, fw);\n\
-    vec3 rd = normalize(uv.x * rt + uv.y * up + 1.6 * fw);\n\
-    vec3 col = mix(vec3(0.03, 0.04, 0.07), vec3(0.08, 0.10, 0.16), uv.y + 0.5);\n\
+    vec3 ro;\n\
+    vec3 rd;\n\
+    slOrbitCamera(fragCoord, vec3(0.0), 5.5, ro, rd);\n\
+    vec3 col = mix(vec3(0.03, 0.04, 0.07), vec3(0.08, 0.10, 0.16), fragCoord.y / iResolution.y);\n\
     float t = 0.0;\n\
     for (int i = 0; i < 96; i++) {\n\
         vec3 p = ro + rd * t;\n\
