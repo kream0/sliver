@@ -44,7 +44,16 @@ async fn main() -> Result<()> {
             let manifest = A2UiCatalogManifest::current();
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
-        "gui" => run_desktop_window_cli(&args[2..]).await?,
+        "gui" => {
+            let result = run_desktop_window_cli(&args[2..]).await;
+            if let Err(e) = &result {
+                eprintln!("Error: {e:?}");
+            }
+            sliver_os_shell::logfile::finish();
+            if result.is_err() {
+                std::process::exit(1);
+            }
+        }
         "fold" => {
             // The workspace as the model and the saved file see it: one statement per name.
             let Some(path) = args.get(2) else {

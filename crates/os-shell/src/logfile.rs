@@ -4,6 +4,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The terminal descriptor and the copying thread, kept to finish the log on exit.
+static TEE: Mutex<Option<(i32, std::thread::JoinHandle<()>)>> = Mutex::new(None);
 
 const ROTATE_AT: u64 = 2 * 1024 * 1024;
 const MAX_WRITTEN: u64 = 8 * 1024 * 1024;
@@ -47,10 +51,12 @@ pub fn tee_output() -> Option<PathBuf> {
         libc::dup2(fds[1], libc::STDOUT_FILENO);
         libc::dup2(fds[1], libc::STDERR_FILENO);
         libc::close(fds[1]);
-        File::from_raw_fd(terminal)
+        terminal
     };
+    let restore = unsafe { libc::dup(terminal) };
+    let terminal = unsafe { File::from_raw_fd(terminal) };
     let mut reader = unsafe { File::from_raw_fd(fds[0]) };
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("sliver-log".into())
         .spawn(move || {
             let mut terminal = terminal;
@@ -71,10 +77,36 @@ pub fn tee_output() -> Option<PathBuf> {
             }
         })
         .ok()?;
+    *TEE.lock().ok()? = Some((restore, handle));
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        finish();
+    }));
     Some(path)
+}
+
+/// Gives stdout and stderr back to the terminal and waits until the log has every line.
+#[cfg(unix)]
+pub fn finish() {
+    use std::io::Write;
+    let Some((terminal, handle)) = TEE.lock().ok().and_then(|mut t| t.take()) else {
+        return;
+    };
+    let _ = std::io::stdout().flush();
+    // SAFETY: the pipe's write ends are replaced by the terminal; the reader then sees the end.
+    unsafe {
+        libc::dup2(terminal, libc::STDOUT_FILENO);
+        libc::dup2(terminal, libc::STDERR_FILENO);
+        libc::close(terminal);
+    }
+    let _ = handle.join();
 }
 
 #[cfg(not(unix))]
 pub fn tee_output() -> Option<PathBuf> {
     None
 }
+
+#[cfg(not(unix))]
+pub fn finish() {}
