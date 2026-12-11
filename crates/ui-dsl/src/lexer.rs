@@ -128,9 +128,18 @@ pub fn lex_line(input: &str) -> LexOutput<'_> {
             b'$' => {
                 let start = i + 1;
                 i = start;
-                while i < len && (is_ident_continue(bytes[i]) || bytes[i] == b'/' || bytes[i] == b'.')
-                {
-                    i += 1;
+                loop {
+                    if i < len && (is_ident_continue(bytes[i]) || bytes[i] == b'/' || bytes[i] == b'.') {
+                        i += 1;
+                        continue;
+                    }
+                    // `$rows[0].name`: a numeric index stays in the pointer
+                    let digits = bytes[(i + 1).min(len)..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    if i < len && bytes[i] == b'[' && digits > 0 && bytes.get(i + 1 + digits) == Some(&b']') {
+                        i += digits + 2;
+                        continue;
+                    }
+                    break;
                 }
                 tokens.push(SpannedToken {
                     token: Token::StatePtr(&input[start..i]),

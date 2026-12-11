@@ -254,6 +254,17 @@ main = VirtualTable($filtered_rows, ["Name", "Price", "Status"])
     }
 
     #[test]
+    fn an_indexed_pointer_is_one_value_not_a_child() {
+        let mut parser = StreamingParser::new();
+        parser.parse_document("@state { bars: [{ value: 3, max: 9 }] }\nroot = Progress(value: $bars[0].value, max: $bars[0].max)\n");
+        assert_eq!(parser.arena.unresolved_placeholder_count(), 0);
+        let root = parser.arena.root.and_then(|r| parser.arena.nodes.get(r)).expect("root");
+        assert!(root.children.is_empty());
+        let all: Vec<&PropValue> = root.args.iter().chain(root.named_props.values()).collect();
+        assert!(all.contains(&&PropValue::StatePointer("/bars/0/max".into())), "{all:?}");
+    }
+
+    #[test]
     fn system_prompt_example_parses_without_degraded_lines() {
         let prompt = frozen_system_prompt_prefix();
         let examples: Vec<&str> = prompt

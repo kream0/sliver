@@ -980,7 +980,7 @@ fn emit_guest_node_recursive(
                 .unwrap_or(50.0);
             let max = node
                 .named_or_arg("max", 1)
-                .and_then(PropValue::as_f64)
+                .and_then(|p| state.resolve_prop(p).as_f64())
                 .unwrap_or(100.0)
                 .max(0.001);
             let label_owned = node

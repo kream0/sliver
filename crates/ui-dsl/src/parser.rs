@@ -1620,7 +1620,8 @@ impl<'a> TokenCursor<'a> {
 }
 
 fn normalize_pointer_path(raw: &str) -> String {
-    let trimmed = raw.trim_start_matches('$');
+    let indexed = raw.trim_start_matches('$').replace('[', ".").replace(']', "");
+    let trimmed = indexed.as_str();
     if trimmed.contains('.') && !trimmed.starts_with('/') {
         format!("/{}", trimmed.replace('.', "/"))
     } else {
