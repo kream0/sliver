@@ -7,7 +7,7 @@ pub use events::{EventBus, UiEvent};
 pub use security::{
     AuditEntry, CapabilityBroker, CapabilityDecision, CapabilityRequest, CapabilityTier,
     HostSecretVault, PendingCapabilityModal, PortalGrant, ScopedSecrets, SetupField,
-    HistoryCard, HistoryPanel, SetupFieldKind, SetupPanel, TrustedHostChromeState, url_host,
+    HistoryCard, HistoryPanel, SetupFieldKind, SetupPanel, TextCursor, TrustedHostChromeState, url_host,
 };
 pub use snapshot::{AppSnapshotSummary, RestoredSnapshot, SnapshotStore};
 pub use state::{ReactiveStateStore, StateMutationPlan};

@@ -4,6 +4,7 @@ pub mod platform;
 pub mod presets;
 pub mod sources;
 pub mod studio;
+pub mod text_edit;
 
 pub use platform::{DeploymentMode, HeadlessGpuSurfaceHost, detect_best_deployment_mode};
 pub use presets::{

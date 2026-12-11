@@ -83,6 +83,26 @@ pub struct AuditEntry {
     pub entry_hash: String,
 }
 
+/// Caret and selection of the focused text field, in characters. `anchor == caret`: no selection.
+/// `first`: the first character shown, so the caret stays in view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextCursor {
+    pub caret: usize,
+    pub anchor: usize,
+    pub first: usize,
+}
+
+impl TextCursor {
+    pub fn at(index: usize) -> Self {
+        Self { caret: index, anchor: index, first: 0 }
+    }
+
+    /// The selected range, start first.
+    pub fn selection(&self) -> std::ops::Range<usize> {
+        self.caret.min(self.anchor)..self.caret.max(self.anchor)
+    }
+}
+
 /// Privileged host-owned chrome state rendered in a hardware-scissor-isolated GPU pass.
 /// Generated OpenUI layouts are scissor-clipped below `TRUSTED_CHROME_BAR_HEIGHT` and cannot draw over modals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +131,8 @@ pub struct TrustedHostChromeState {
     /// toast over the workspace, where the prompt being typed cannot hide it.
     #[serde(skip)]
     pub status_alert: u8,
+    #[serde(skip)]
+    pub edit: TextCursor,
     /// AST patches committed by the stream in progress, shown while `stream_active`.
     #[serde(default)]
     pub stream_lines: usize,
@@ -226,6 +248,7 @@ impl Default for TrustedHostChromeState {
             focused_pointer: None,
             command_status: String::new(),
             status_alert: 0,
+            edit: TextCursor::default(),
             stream_lines: 0,
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),

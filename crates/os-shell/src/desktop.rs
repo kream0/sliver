@@ -25,11 +25,15 @@ use serde_json::Value;
 use sliver_ai_bridge::{AiBridge, AiStreamPacket};
 use sliver_host_core::{SetupFieldKind, UiEvent};
 use crate::history::{History, TurnMode};
+use crate::text_edit::{self, EditOp, UndoStack};
 use sliver_renderer::{
     CanvasView, HOST_COMMAND_BAR_MIN_WIDTH, HitRegion, SliverFrameRenderer, TRUSTED_CHROME_HEIGHT,
     canvas_handler, capability_modal_buttons, history_button_rect, history_first_for_latest,
     history_geometry, history_width, host_command_bar_rect, setup_panel_geometry,
+    BAR_TEXT_SIZE, INPUT_TEXT_SIZE, SETUP_TEXT_SIZE, char_index_at, command_bar_text_box,
+    input_text_box, scroll_to_caret, setup_field_text_box,
 };
+use sliver_host_core::TextCursor;
 use sliver_ui_dsl::{PropValue, UiNode, WidgetKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -91,6 +95,14 @@ struct CanvasDrag {
 
 /// Native Cross-Platform Desktop / Borderless Fullscreen Kiosk Host (`winit` + `wgpu` Swapchain)
 /// supporting Linux Wayland/X11, Windows Win32+DX12 Shell Launcher, and macOS Metal Kiosk.
+/// The text field with the keyboard focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FieldRef {
+    Command,
+    Setup(usize),
+    Input(String),
+}
+
 pub struct DesktopKioskWindowApp {
     pub runtime: SliverRuntime,
     pub borderless_kiosk: bool,
@@ -144,6 +156,11 @@ pub struct DesktopKioskWindowApp {
     turn: Option<PendingTurn>,
     /// The bar holds a prompt taken from a "New" card: Enter starts a new workspace.
     next_new: bool,
+    field_undo: UndoStack,
+    /// The left button went down in a text field: moving the mouse extends the selection.
+    text_drag: bool,
+    /// Time, place and count of the last click in a text field, for double and triple clicks.
+    last_click: Option<(Instant, (f32, f32), u8)>,
 }
 
 impl DesktopKioskWindowApp {
@@ -193,6 +210,9 @@ impl DesktopKioskWindowApp {
             history: History::new(),
             history_wheel: 0.0,
             history_closed: false,
+            field_undo: UndoStack::default(),
+            text_drag: false,
+            last_click: None,
             turn: None,
             next_new: false,
         }
@@ -275,6 +295,197 @@ impl DesktopKioskWindowApp {
         chrome.command_focused = false;
         chrome.focused_pointer = None;
         chrome.setup.focused = None;
+        self.text_drag = false;
+    }
+
+    // ----------------------------------------------------------- text fields
+
+    fn focused_field(&self) -> Option<FieldRef> {
+        let chrome = &self.runtime.host.chrome;
+        if let Some(i) = chrome.setup.focused {
+            return Some(FieldRef::Setup(i));
+        }
+        if chrome.command_focused {
+            return Some(FieldRef::Command);
+        }
+        chrome.focused_pointer.clone().map(FieldRef::Input)
+    }
+
+    fn field_value(&self, field: &FieldRef) -> String {
+        let chrome = &self.runtime.host.chrome;
+        match field {
+            FieldRef::Command => chrome.command_input.clone(),
+            FieldRef::Setup(i) => chrome.setup.fields.get(*i).map(|f| f.value.clone()).unwrap_or_default(),
+            FieldRef::Input(pointer) => self.state_text(pointer),
+        }
+    }
+
+    fn field_is_secret(&self, field: &FieldRef) -> bool {
+        matches!(field, FieldRef::Setup(i) if self.runtime.host.chrome.setup.fields.get(*i).is_some_and(|f| f.kind == SetupFieldKind::Secret))
+    }
+
+    /// The text as drawn: a secret shows one dot per character.
+    fn field_shown(&self, field: &FieldRef) -> String {
+        let value = self.field_value(field);
+        if self.field_is_secret(field) {
+            "•".repeat(value.chars().count())
+        } else {
+            value
+        }
+    }
+
+    fn set_field_value(&mut self, field: &FieldRef, value: String) {
+        let chrome = &mut self.runtime.host.chrome;
+        match field {
+            FieldRef::Command => chrome.command_input = value,
+            FieldRef::Setup(i) => {
+                if let Some(f) = chrome.setup.fields.get_mut(*i) {
+                    f.value = value;
+                }
+            }
+            FieldRef::Input(pointer) => self.dispatch(UiEvent::InputChanged { pointer: pointer.clone(), value }),
+        }
+    }
+
+    /// Left edge, width and text size of the field's text, as the scene draws it.
+    fn field_text_box(&mut self, field: &FieldRef) -> Option<(f32, f32, f32)> {
+        let (vw, vh) = self.logical_viewport();
+        let chrome = &self.runtime.host.chrome;
+        let renderer = self.renderer.as_mut()?;
+        match field {
+            FieldRef::Command => {
+                let (x, w) = command_bar_text_box(chrome, &mut renderer.atlas, host_command_bar_rect(vw));
+                Some((x, w, BAR_TEXT_SIZE))
+            }
+            FieldRef::Setup(i) => {
+                let vw = vw - history_width(&chrome.history, vw);
+                let g = setup_panel_geometry(vw, vh, chrome.setup.fields.len(), chrome.setup.errors.len());
+                let (x, w) = setup_field_text_box(*g.fields.get(*i)?);
+                Some((x, w, SETUP_TEXT_SIZE))
+            }
+            FieldRef::Input(pointer) => {
+                let hit = renderer.layout.hit_regions.iter().rev().find(|h| {
+                    matches!(h.kind, WidgetKind::Input | WidgetKind::CommandBar)
+                        && h.bound_pointer.as_deref() == Some(pointer.as_str())
+                })?;
+                let (x, w) = input_text_box(hit.rect);
+                Some((x, w, INPUT_TEXT_SIZE))
+            }
+        }
+    }
+
+    /// Moves the first shown character so the caret of the focused field stays in view.
+    fn sync_field_scroll(&mut self) {
+        let Some(field) = self.focused_field() else {
+            return;
+        };
+        let Some((_, w, size)) = self.field_text_box(&field) else {
+            return;
+        };
+        let shown = self.field_shown(&field);
+        let n = shown.chars().count();
+        let mut cur = self.runtime.host.chrome.edit;
+        cur.caret = cur.caret.min(n);
+        cur.anchor = cur.anchor.min(n);
+        if let Some(r) = self.renderer.as_mut() {
+            cur.first = scroll_to_caret(&mut r.atlas, &shown, cur.caret, cur.first, size, w);
+        }
+        self.runtime.host.chrome.edit = cur;
+    }
+
+    /// A field just got the focus: the caret goes to the end of its text, and its undo starts empty.
+    fn field_focused(&mut self) {
+        let n = self.focused_field().map_or(0, |f| self.field_value(&f).chars().count());
+        self.runtime.host.chrome.edit = TextCursor::at(n);
+        self.field_undo.clear();
+        self.sync_field_scroll();
+    }
+
+    fn apply_edit(&mut self, op: EditOp) {
+        let Some(field) = self.focused_field() else {
+            return;
+        };
+        let moves_only = matches!(op, EditOp::Move(..) | EditOp::SelectAll | EditOp::Copy);
+        if field == FieldRef::Command && self.runtime.host.chrome.stream_active && !moves_only {
+            return;
+        }
+        let mut value = self.field_value(&field);
+        let secret = self.field_is_secret(&field);
+        let clipboard = if op == EditOp::Paste { clipboard_text() } else { None };
+        let mut cur = self.runtime.host.chrome.edit;
+        let out = text_edit::apply(&mut value, &mut cur, &op, &mut self.field_undo, clipboard, secret);
+        self.runtime.host.chrome.edit = cur;
+        if let Some(text) = out.copied {
+            set_clipboard_text(&text);
+        }
+        if out.changed {
+            self.set_field_value(&field, value);
+        }
+        self.sync_field_scroll();
+        self.request_redraw();
+    }
+
+    /// A press at `cx` in the focused field: one click puts the caret, two select a word, three
+    /// select everything; Shift extends the selection.
+    fn click_in_field(&mut self, cx: f32, cy: f32) {
+        let Some(field) = self.focused_field() else {
+            return;
+        };
+        let Some((x, _, size)) = self.field_text_box(&field) else {
+            return;
+        };
+        let shown = self.field_shown(&field);
+        let mut cur = self.runtime.host.chrome.edit;
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        let index = char_index_at(&mut r.atlas, &shown, cur.first, size, cx - x);
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some((t, (px, py), n)) if now.duration_since(t) < Duration::from_millis(450) && (px - cx).abs() < 5.0 && (py - cy).abs() < 5.0 => n % 3 + 1,
+            _ => 1,
+        };
+        self.last_click = Some((now, (cx, cy), count));
+        match count {
+            1 if self.modifiers.shift_key() => cur.caret = index,
+            1 => {
+                cur.caret = index;
+                cur.anchor = index;
+            }
+            2 => {
+                let word = text_edit::word_at(&shown, index);
+                cur.anchor = word.start;
+                cur.caret = word.end;
+            }
+            _ => {
+                cur.anchor = 0;
+                cur.caret = shown.chars().count();
+            }
+        }
+        self.runtime.host.chrome.edit = cur;
+        self.text_drag = count == 1;
+        self.sync_field_scroll();
+        self.request_redraw();
+    }
+
+    fn drag_in_field(&mut self) {
+        let Some(field) = self.focused_field() else {
+            self.text_drag = false;
+            return;
+        };
+        let Some((x, _, size)) = self.field_text_box(&field) else {
+            return;
+        };
+        let shown = self.field_shown(&field);
+        let first = self.runtime.host.chrome.edit.first;
+        if let Some(r) = self.renderer.as_mut() {
+            let index = char_index_at(&mut r.atlas, &shown, first, size, self.cursor_pos.0 - x);
+            if index != self.runtime.host.chrome.edit.caret {
+                self.runtime.host.chrome.edit.caret = index;
+                self.sync_field_scroll();
+                self.request_redraw();
+            }
+        }
     }
 
     /// The user answered the host modal: the broker records it, and a source waiting for that
@@ -303,8 +514,12 @@ impl DesktopKioskWindowApp {
             return false;
         }
         if let Some(i) = g.fields.iter().position(|b| b.contains(cx, cy)) {
-            self.unfocus();
-            self.runtime.host.chrome.setup.focused = Some(i);
+            if self.focused_field() != Some(FieldRef::Setup(i)) {
+                self.unfocus();
+                self.runtime.host.chrome.setup.focused = Some(i);
+                self.field_focused();
+            }
+            self.click_in_field(cx, cy);
         } else if let Some(i) = g.retry.iter().position(|b| b.contains(cx, cy)) {
             if let Some((name, _)) = self.runtime.host.chrome.setup.errors.get(i).cloned() {
                 self.sources.retry(&name);
@@ -542,6 +757,7 @@ impl DesktopKioskWindowApp {
         let bar = host_command_bar_rect(vw);
         if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && bar.contains(cx, cy) {
             self.focus_command_bar();
+            self.click_in_field(cx, cy);
             return;
         }
         if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && history_button_rect(vw).contains(cx, cy) {
@@ -582,9 +798,13 @@ impl DesktopKioskWindowApp {
 
         match hit.kind {
             WidgetKind::Input | WidgetKind::CommandBar => {
-                let chrome = &mut self.runtime.host.chrome;
-                chrome.command_focused = false;
-                chrome.focused_pointer = hit.bound_pointer.clone();
+                let target = hit.bound_pointer.clone().map(FieldRef::Input);
+                if target.is_some() && self.focused_field() != target {
+                    self.unfocus();
+                    self.runtime.host.chrome.focused_pointer = hit.bound_pointer.clone();
+                    self.field_focused();
+                }
+                self.click_in_field(cx, cy);
                 self.request_redraw();
             }
             WidgetKind::Toggle | WidgetKind::Checkbox => {
@@ -652,6 +872,7 @@ impl DesktopKioskWindowApp {
 
     fn on_left_release(&mut self) {
         self.dragging_slider = None;
+        self.text_drag = false;
         self.flush_canvas_input();
         let Some(drag) = self.canvas_drag.take() else {
             return;
@@ -873,10 +1094,14 @@ impl DesktopKioskWindowApp {
     // ------------------------------------------------------------- keyboard
 
     fn focus_command_bar(&mut self) {
+        let before = self.focused_field();
         let chrome = &mut self.runtime.host.chrome;
         chrome.focused_pointer = None;
         chrome.setup.focused = None;
         chrome.command_focused = true;
+        if before != Some(FieldRef::Command) {
+            self.field_focused();
+        }
         self.request_redraw();
     }
 
@@ -894,14 +1119,12 @@ impl DesktopKioskWindowApp {
                         event_loop.exit();
                     }
                     "s" => self.save_workspace(),
-                    "v" => {
-                        if let Some(text) = clipboard_text() {
-                            self.insert_text(&text);
+                    "a" | "c" | "x" | "v" | "z" if self.text_focused() => {
+                        if let Some(op) = text_edit::key_op(&event.logical_key, None, true, false, shift) {
+                            self.apply_edit(op);
                         }
                     }
-                    "z" if !self.text_focused() => {
-                        self.dispatch(if shift { UiEvent::Redo } else { UiEvent::Undo });
-                    }
+                    "z" => self.dispatch(if shift { UiEvent::Redo } else { UiEvent::Undo }),
                     // Versions: previous, next, and the history column.
                     "[" => self.step_version(-1),
                     "]" => self.step_version(1),
@@ -959,13 +1182,16 @@ impl DesktopKioskWindowApp {
                     }
                     _ => self.unfocus(),
                 }
+                if self.text_focused() {
+                    self.field_focused();
+                }
                 self.request_redraw();
             }
-            Key::Named(NamedKey::Backspace) => self.delete_backward(command),
-            _ => {
-                if !command {
-                    if let Some(text) = event.text.as_ref() {
-                        self.insert_text(text);
+            key => {
+                if self.text_focused() {
+                    let text = event.text.as_ref().map(|t| t.as_str());
+                    if let Some(op) = text_edit::key_op(key, text, command, self.modifiers.alt_key(), shift) {
+                        self.apply_edit(op);
                     }
                 }
             }
@@ -977,64 +1203,6 @@ impl DesktopKioskWindowApp {
         chrome.command_focused || chrome.focused_pointer.is_some() || chrome.setup.focused.is_some()
     }
 
-    /// Types `text` into the focused field; control characters are dropped, line breaks become spaces.
-    fn insert_text(&mut self, text: &str) {
-        let clean: String = text
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
-            .filter(|c| !c.is_control())
-            .collect();
-        if clean.is_empty() {
-            return;
-        }
-        let setup = &mut self.runtime.host.chrome.setup;
-        if let Some(field) = setup.focused.and_then(|i| setup.fields.get_mut(i)) {
-            field.value.push_str(&clean);
-            self.request_redraw();
-            return;
-        }
-        if self.runtime.host.chrome.command_focused {
-            if !self.runtime.host.chrome.stream_active {
-                self.runtime.host.chrome.command_input.push_str(&clean);
-                self.request_redraw();
-            }
-        } else if let Some(pointer) = self.runtime.host.chrome.focused_pointer.clone() {
-            let mut value = self.state_text(&pointer);
-            value.push_str(&clean);
-            self.dispatch(UiEvent::InputChanged { pointer, value });
-        }
-    }
-
-    /// Backspace removes one character; with Cmd it clears the field.
-    fn delete_backward(&mut self, whole: bool) {
-        let setup = &mut self.runtime.host.chrome.setup;
-        if let Some(field) = setup.focused.and_then(|i| setup.fields.get_mut(i)) {
-            if whole {
-                field.value.clear();
-            } else {
-                field.value.pop();
-            }
-            self.request_redraw();
-            return;
-        }
-        if self.runtime.host.chrome.command_focused {
-            let input = &mut self.runtime.host.chrome.command_input;
-            if whole {
-                input.clear();
-            } else {
-                input.pop();
-            }
-            self.request_redraw();
-        } else if let Some(pointer) = self.runtime.host.chrome.focused_pointer.clone() {
-            let mut value = self.state_text(&pointer);
-            if whole {
-                value.clear();
-            } else {
-                value.pop();
-            }
-            self.dispatch(UiEvent::InputChanged { pointer, value });
-        }
-    }
 
     // ------------------------------------------------------------ AI stream
 
@@ -1350,6 +1518,7 @@ impl DesktopKioskWindowApp {
         self.runtime.host.chrome.command_input = v.prompt.clone();
         if edit_first {
             self.focus_command_bar();
+            self.field_focused();
             self.set_status(format!("Change the prompt of v{}, then press Enter", v.n));
         } else {
             self.submit_prompt(v.mode == TurnMode::Edit);
@@ -1542,6 +1711,21 @@ pub(crate) fn file_slug(title: &str) -> String {
 }
 
 /// Clipboard text. macOS reads it with `pbpaste`; other systems have no clipboard here yet.
+fn set_clipboard_text(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = text;
+}
+
 fn clipboard_text() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -1698,6 +1882,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 if self.canvas_drag.is_some() {
                     self.on_canvas_cursor_moved();
                 }
+                if self.text_drag {
+                    self.drag_in_field();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -1741,6 +1928,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
             }
             WindowEvent::RedrawRequested => {
                 self.flush_canvas_input();
+                self.sync_field_scroll();
                 let scale = self.scale_factor() as f32;
                 if let (Some(surface), Some(cfg), Some(renderer)) = (
                     &self.surface,

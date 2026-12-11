@@ -1,5 +1,6 @@
 pub mod a11y;
 pub mod canvas;
+pub mod field;
 pub mod gpu;
 pub mod layout;
 pub mod scene;
@@ -7,6 +8,10 @@ pub mod text;
 
 pub use a11y::build_accesskit_tree_update;
 pub use canvas::{CanvasView, canvas_handler};
+pub use field::{
+    BAR_TEXT_SIZE, INPUT_TEXT_SIZE, SETUP_TEXT_SIZE, char_index_at, command_bar_text_box,
+    input_text_box, scroll_to_caret, setup_field_text_box,
+};
 pub use gpu::WgpuVectorRenderer;
 pub use layout::{
     DirtyLayoutEngine, HISTORY_WIDTH, HOST_COMMAND_BAR_MIN_WIDTH, HistoryCardGeometry,

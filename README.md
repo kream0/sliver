@@ -134,8 +134,10 @@ sliver gui ~/.sliver/history/<session>.json # reopen a session with its versions
 | `Esc` | Leave the field |
 | `Cmd+Y` | Show or hide the history column |
 | `Cmd+[` / `Cmd+]` (or `Cmd+Option+←` / `→`) | Show the previous or next version |
-| `Cmd+Z` / `Cmd+Shift+Z` | Undo or redo a change of the workspace state |
+| `Cmd+Z` / `Cmd+Shift+Z` | Undo or redo a change of the workspace state (in a text field: undo the typing) |
 | `Cmd+S` | Save the workspace to `~/.sliver/workspaces/` |
+
+Text fields (the command bar, the setup panel and the workspace inputs) edit like macOS fields: click to place the caret, drag or `Shift`+arrows to select, double-click for a word, triple-click for all, `Cmd+A`, `Cmd+C`, `Cmd+X`, `Cmd+V`, `Option`+arrows by word, `Cmd`+arrows to the start or the end, `Option`/`Cmd`+`Backspace` to delete a word or up to the start, `Cmd+Z` / `Cmd+Shift+Z` inside the field. A secret field never copies its value.
 
 **Providers and fallback:** each request goes to the first configured provider. When it fails before its first line (HTTP error, rate limit, empty answer, 60 s without data), the next configured provider gets the same request, and a toast says so. When every provider fails, a red toast shows each error, and the prompt stays in the bar: `Enter` sends it again.
 

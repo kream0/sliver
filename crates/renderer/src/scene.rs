@@ -203,28 +203,8 @@ fn emit_empty_note(out: &mut Vec<GpuInstance>, atlas: &mut GlyphAtlas, b: Layout
     );
 }
 
-/// Longest end of `text` that fits in `max_w`: a text field being typed shows its last characters.
-fn tail_fitting(
-    atlas: &mut GlyphAtlas,
-    text: &str,
-    size: f32,
-    family: FontFamily,
-    max_w: f32,
-) -> String {
-    let mut start = 0usize;
-    let chars: Vec<char> = text.chars().collect();
-    while start < chars.len() {
-        let tail: String = chars[start..].iter().collect();
-        if atlas.measure_width(&tail, size, family) <= max_w {
-            return tail;
-        }
-        start += 1;
-    }
-    String::new()
-}
-
 /// Text caret of the focused field.
-fn emit_caret(out: &mut Vec<GpuInstance>, x: f32, y: f32, height: f32) {
+pub(crate) fn emit_caret(out: &mut Vec<GpuInstance>, x: f32, y: f32, height: f32) {
     out.push(GpuInstance::solid_rect(x + 1.0, y, 1.6, height, 0.0, COL_ACCENT_CYAN));
 }
 
@@ -288,8 +268,9 @@ fn emit_setup_panel(
             if focused { 1.8 } else { 1.0 },
             if focused { COL_ACCENT_CYAN } else { COL_BORDER_BRIGHT },
         ));
-        let size = 13.0;
-        let (tx, ty, tw) = (b.x + 10.0, b.y + 9.0, b.width - 20.0);
+        let size = crate::field::SETUP_TEXT_SIZE;
+        let (tx, tw) = crate::field::setup_field_text_box(*b);
+        let ty = b.y + 9.0;
         let shown = match field.kind {
             SetupFieldKind::Secret => "•".repeat(field.value.chars().count().min(64)),
             _ => field.value.clone(),
@@ -304,12 +285,8 @@ fn emit_setup_panel(
                 emit_caret(out, tx, b.y + 8.0, 18.0);
             }
         } else {
-            let tail = tail_fitting(atlas, &shown, size, FontFamily::SansRegular, tw - 4.0);
-            emit_text(out, atlas, &tail, tx, ty, size, tw, FontFamily::SansRegular, COL_TEXT_PRIMARY);
-            if focused {
-                let w = atlas.measure_width(&tail, size, FontFamily::SansRegular);
-                emit_caret(out, tx + w.min(tw), b.y + 8.0, 18.0);
-            }
+            let cursor = focused.then_some(&chrome.edit);
+            crate::field::emit_field_text(out, atlas, &shown, cursor, tx, ty, b.y + 8.0, tw, size, COL_TEXT_PRIMARY);
         }
         if !field.note.is_empty() {
             let lines = wrap_text(atlas, &field.note, 11.0, b.width, FontFamily::SansRegular, 2);
@@ -382,15 +359,13 @@ fn emit_host_command_bar(
         border,
     ));
 
-    let size = 13.0;
-    let mut text_x = bar.x + 12.0;
+    let size = crate::field::BAR_TEXT_SIZE;
     let text_y = bar.y + 8.0;
-    let family = FontFamily::SansRegular;
+    let family = crate::field::FIELD_FAMILY;
 
     // What Enter does: "Edit · <title> · v3" or "New workspace".
-    if !chrome.stream_active && !chrome.target_label.is_empty() && bar.width > 420.0 {
+    if let Some(lw) = crate::field::mode_chip_width(chrome, atlas, bar) {
         let label = &chrome.target_label;
-        let lw = atlas.measure_width(label, 11.5, FontFamily::SansSemiBold).min(bar.width * 0.4);
         let new = label.starts_with("New");
         let (fill, edge, ink) = if new {
             ([0.10, 0.22, 0.16, 1.0], COL_EMERALD, COL_EMERALD)
@@ -400,9 +375,8 @@ fn emit_host_command_bar(
         // The measure runs a little short of the drawn glyphs: the chip and the text get slack.
         out.push(GpuInstance::sdf_rect(bar.x + 5.0, bar.y + 5.0, lw + 26.0, bar.height - 10.0, 5.0, fill, fill, 1.0, edge));
         emit_text(out, atlas, label, bar.x + 14.0, bar.y + 9.0, 11.5, lw + 12.0, FontFamily::SansSemiBold, ink);
-        text_x = bar.x + lw + 42.0;
     }
-    let text_w = bar.x + bar.width - 12.0 - text_x;
+    let (text_x, text_w) = crate::field::command_bar_text_box(chrome, atlas, bar);
 
     if chrome.stream_active {
         let msg = format!(
@@ -414,15 +388,9 @@ fn emit_host_command_bar(
     }
 
     if chrome.command_focused || !chrome.command_input.is_empty() {
-        let shown = tail_fitting(atlas, &chrome.command_input, size, family, text_w - 4.0);
-        emit_text(out, atlas, &shown, text_x, text_y, size, text_w, family, COL_TEXT_PRIMARY);
+        let cursor = chrome.command_focused.then_some(&chrome.edit);
+        crate::field::emit_field_text(out, atlas, &chrome.command_input, cursor, text_x, text_y, bar.y + 7.0, text_w, size, COL_TEXT_PRIMARY);
         if chrome.command_focused {
-            let typed_w = if shown.is_empty() {
-                0.0
-            } else {
-                atlas.measure_width(&shown, size, family)
-            };
-            emit_caret(out, text_x + typed_w.min(text_w), bar.y + 7.0, 18.0);
             if chrome.command_input.is_empty() {
                 emit_text(
                     out,
@@ -780,33 +748,16 @@ fn emit_guest_node_recursive(
                 .named_or_arg("placeholder", 1)
                 .map(|p| state.resolve_text(p))
                 .unwrap_or_else(|| "Type to filter locally...".to_string());
-            let text_w = b.width - 72.0;
-            let (shown, col) = if val.is_empty() {
-                (placeholder, COL_TEXT_MUTED)
-            } else if focused {
-                // Keep the end of a long value visible: the caret sits there.
-                (tail_fitting(atlas, &val, 13.5, FontFamily::SansRegular, text_w - 4.0), COL_TEXT_PRIMARY)
+            let (text_x, text_w) = crate::field::input_text_box(b);
+            let size = crate::field::INPUT_TEXT_SIZE;
+            if val.is_empty() {
+                emit_text(out, atlas, &placeholder, text_x, b.y + 11.0, size, text_w, FontFamily::SansRegular, COL_TEXT_MUTED);
+                if focused {
+                    emit_caret(out, text_x, b.y + 9.0, 19.0);
+                }
             } else {
-                (val.clone(), COL_TEXT_PRIMARY)
-            };
-            emit_text(
-                out,
-                atlas,
-                &shown,
-                b.x + 12.0,
-                b.y + 11.0,
-                13.5,
-                text_w,
-                FontFamily::SansRegular,
-                col,
-            );
-            if focused {
-                let typed_w = if val.is_empty() {
-                    0.0
-                } else {
-                    atlas.measure_width(&shown, 13.5, FontFamily::SansRegular)
-                };
-                emit_caret(out, b.x + 12.0 + typed_w.min(text_w), b.y + 9.0, 19.0);
+                let cursor = focused.then_some(&host.chrome.edit);
+                crate::field::emit_field_text(out, atlas, &val, cursor, text_x, b.y + 11.0, b.y + 9.0, text_w, size, COL_TEXT_PRIMARY);
             }
         }
         WidgetKind::Slider => {
