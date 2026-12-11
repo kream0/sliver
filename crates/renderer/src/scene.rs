@@ -66,6 +66,18 @@ impl GpuInstance {
         }
     }
 
+    /// One triangle of a filled polygon; `outline` marks the edges that get anti-aliasing.
+    pub fn triangle(a: (f32, f32), b: (f32, f32), c: (f32, f32), outline: u8, color: [f32; 4]) -> Self {
+        Self {
+            rect: [a.0, a.1, b.0, b.1],
+            color_top: color,
+            color_bottom: color,
+            border_color: [c.0, c.1, f32::from(outline), 0.0],
+            uv_rect: [0.0; 4],
+            params: [0.0, 0.0, 3.0, 0.0],
+        }
+    }
+
     pub fn vector_line(x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) -> Self {
         Self {
             rect: [x0, y0, x1, y1],

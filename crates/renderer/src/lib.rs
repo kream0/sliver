@@ -3,6 +3,7 @@ pub mod canvas;
 pub mod field;
 pub mod gpu;
 pub mod layout;
+mod polyfill;
 pub mod scene;
 pub mod text;
 

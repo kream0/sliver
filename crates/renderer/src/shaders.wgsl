@@ -15,6 +15,7 @@ var glyph_sampler: sampler;
 struct InstanceInput {
     // mode 0 & 1: (x, y, w, h) in pixels
     // mode 2 (vector line): (x0, y0, x1, y1) in pixels
+    // mode 3 (triangle): (ax, ay, bx, by); border_color = (cx, cy, outline edge mask, 0)
     @location(0) rect: vec4<f32>,
     @location(1) color_top: vec4<f32>,
     @location(2) color_bottom: vec4<f32>,
@@ -63,6 +64,13 @@ fn vs_main(
         box_min = min(p0, p1) - vec2<f32>(pad, pad);
         let box_max = max(p0, p1) + vec2<f32>(pad, pad);
         box_size = max(box_max - box_min, vec2<f32>(1.0, 1.0));
+    } else if (mode == 3) {
+        let a = inst.rect.xy;
+        let b = inst.rect.zw;
+        let c = inst.border_color.xy;
+        box_min = min(min(a, b), c) - vec2<f32>(1.5, 1.5);
+        let box_max = max(max(a, b), c) + vec2<f32>(1.5, 1.5);
+        box_size = max(box_max - box_min, vec2<f32>(1.0, 1.0));
     } else {
         let aa_pad = select(0.0, 1.5, mode == 0);
         box_min = inst.rect.xy - vec2<f32>(aa_pad, aa_pad);
@@ -101,9 +109,37 @@ fn sdf_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
+// Coverage of one triangle edge, `s` = winding: outline edges fade over one pixel, inner cuts
+// are hard so neighbouring triangles meet without a seam.
+fn tri_edge(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, s: f32, soft: bool) -> f32 {
+    let e = p1 - p0;
+    let d = s * (e.x * (p.y - p0.y) - e.y * (p.x - p0.x)) / max(length(e), 0.0001);
+    if (soft) {
+        return clamp(d + 0.5, 0.0, 1.0);
+    }
+    return select(0.0, 1.0, d >= 0.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let mode = i32(in.params.z + 0.5);
+
+    // Mode 3: one triangle of a filled polygon
+    if (mode == 3) {
+        let a = in.rect.xy;
+        let b = in.rect.zw;
+        let c = in.border_color.xy;
+        let mask = u32(in.border_color.z + 0.5);
+        let s = select(-1.0, 1.0, (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0.0);
+        let cov = min(
+            min(tri_edge(in.pixel_pos, a, b, s, (mask & 1u) != 0u), tri_edge(in.pixel_pos, b, c, s, (mask & 2u) != 0u)),
+            tri_edge(in.pixel_pos, c, a, s, (mask & 4u) != 0u),
+        );
+        if (cov <= 0.001) {
+            discard;
+        }
+        return vec4<f32>(in.color_top.rgb, in.color_top.a * cov);
+    }
 
     // Mode 1: Subpixel-antialiased GPU Glyph Atlas sample
     if (mode == 1) {

@@ -14,6 +14,8 @@ use sliver_ui_dsl::{PropValue, UiNode};
 
 /// Upper bound on drawn commands, so a runaway `@compute` cannot flood the GPU buffer.
 const MAX_COMMANDS: usize = 6_000;
+/// Triangles of filled shapes per canvas.
+const MAX_TRIANGLES: usize = 40_000;
 const INNER_PAD: f32 = 8.0;
 const CAPTION_H: f32 = 22.0;
 
@@ -158,6 +160,7 @@ pub fn emit_canvas_widget(
         atlas,
         out,
         budget: MAX_COMMANDS,
+        triangles: MAX_TRIANGLES,
     };
     painter.draw(&commands);
 }
@@ -168,6 +171,7 @@ struct Painter<'a> {
     atlas: &'a mut GlyphAtlas,
     out: &'a mut Vec<GpuInstance>,
     budget: usize,
+    triangles: usize,
 }
 
 impl Painter<'_> {
@@ -263,8 +267,13 @@ impl Painter<'_> {
                 let closed = kind == "polygon"
                     || kind == "poly"
                     || cmd.get("closed").and_then(Value::as_bool).unwrap_or(false);
-                let color = stroke.or(fill).unwrap_or(DEFAULT_STROKE);
-                self.view_path(&pts, closed, line_w, color);
+                // As in the HTML canvas, `fill` fills the shape (closing it), `stroke` draws its outline.
+                if let Some(fill) = fill {
+                    self.view_fill(&pts, fill);
+                }
+                if stroke.is_some() || fill.is_none() {
+                    self.view_path(&pts, closed, line_w, stroke.unwrap_or(DEFAULT_STROKE));
+                }
             }
             "circle" | "dot" | "point" | "disc" => {
                 let (Some(cx), Some(cy)) = (get_num(cmd, &["x", "cx"]), get_num(cmd, &["y", "cy"])) else {
@@ -295,8 +304,12 @@ impl Painter<'_> {
                         (cx + ex * rot.cos() - ey * rot.sin(), cy + ex * rot.sin() + ey * rot.cos())
                     })
                     .collect();
-                let color = stroke.or(fill).unwrap_or(DEFAULT_STROKE);
-                self.view_path(&pts, true, line_w, color);
+                if let Some(fill) = fill {
+                    self.view_fill(&pts, fill);
+                }
+                if stroke.is_some() || fill.is_none() {
+                    self.view_path(&pts, true, line_w, stroke.unwrap_or(DEFAULT_STROKE));
+                }
             }
             "arc" => {
                 let (Some(cx), Some(cy)) = (get_num(cmd, &["x", "cx"]), get_num(cmd, &["y", "cy"])) else {
@@ -312,8 +325,15 @@ impl Painter<'_> {
                         (cx + r * t.cos(), cy + r * t.sin())
                     })
                     .collect();
-                let color = stroke.or(fill).unwrap_or(DEFAULT_STROKE);
-                self.view_path(&pts, false, line_w, color);
+                // A filled arc is a pie slice.
+                if let Some(fill) = fill {
+                    let mut wedge = vec![(cx, cy)];
+                    wedge.extend_from_slice(&pts);
+                    self.view_fill(&wedge, fill);
+                }
+                if stroke.is_some() || fill.is_none() {
+                    self.view_path(&pts, false, line_w, stroke.unwrap_or(DEFAULT_STROKE));
+                }
             }
             "rect" | "rectangle" | "box" => {
                 let (Some(x), Some(y)) = (get_num(cmd, &["x"]), get_num(cmd, &["y"])) else {
@@ -384,6 +404,24 @@ impl Painter<'_> {
         }
         if closed && screen.len() > 2 {
             self.screen_line(screen[screen.len() - 1], screen[0], w, color);
+        }
+    }
+
+    fn view_fill(&mut self, pts: &[(f32, f32)], color: [f32; 4]) {
+        if color[3] <= 0.001 || pts.len() < 3 {
+            return;
+        }
+        let screen: Vec<(f32, f32)> = pts.iter().map(|p| self.view.to_screen(p.0, p.1)).collect();
+        if screen.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+            return;
+        }
+        let clipped = crate::polyfill::clip_polygon(&screen, self.clip);
+        for ([a, b, c], outline) in crate::polyfill::triangulate(&clipped) {
+            if self.triangles == 0 {
+                return;
+            }
+            self.triangles -= 1;
+            self.out.push(GpuInstance::triangle(a, b, c, outline, color));
         }
     }
 

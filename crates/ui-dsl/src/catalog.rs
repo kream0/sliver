@@ -505,7 +505,9 @@ Show the status and the error near the data. Computes must accept `null` before 
 - Commands are objects: `{type: \"line\", x1, y1, x2, y2}`, `{type: \"polyline\", points: [[x, y], ...], closed?}`, \
 `{type: \"circle\", x, y, r}`, `{type: \"ellipse\", x, y, rx, ry}`, `{type: \"arc\", x, y, r, start, end}` (radians), \
 `{type: \"rect\", x, y, w, h}`, `{type: \"text\", x, y, text, size?, align?}`. \
-Style keys: `stroke`, `fill` (CSS colors), `lineWidth` (screen pixels), `opacity`. Only rect and circle can be filled.\n\
+Style keys: `stroke`, `fill` (CSS colors), `lineWidth` (screen pixels), `opacity`. \
+`fill` fills rect, circle, ellipse, polyline (closed for the fill, concave allowed) and arc (a pie slice); \
+with `fill` alone there is no outline, add `stroke` for one.\n\
 - Build `commands` in a `@compute` from state; the scene changes when the state changes.\n\
 - `on_drag` receives `{x, y, dx, dy}` in view units, `on_wheel` receives `{x, y, delta}` (delta > 0 zooms in), `on_click` receives `{x, y}`.\n\
 - 3D: keep the angles in `@state`; the `@compute` rotates each 3D point, projects it with perspective and draws edges as lines, \
