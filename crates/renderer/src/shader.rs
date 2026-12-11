@@ -345,6 +345,7 @@ pub fn emit_shader_widget(
 pub struct ShaderProbe {
     pub name: String,
     pub flat: bool,
+    pub no_shape: bool,
     pub ignores_data: bool,
     pub ignores_pointer: bool,
 }
@@ -377,6 +378,24 @@ pub fn with_other_pointer(d: &ShaderDraw) -> ShaderDraw {
     o.uniform.view = [d.uniform.view[0] + 160.0, d.uniform.view[1] + 90.0, d.uniform.view[2] * 1.6, 0.0];
     o.uniform.mouse = [d.rect.width * 0.3, d.rect.height * 0.65, 1.0, 0.0];
     o
+}
+
+pub fn edge_count(rgba: &[u8], width: u32, height: u32, rect: LayoutBox, top: f32) -> u32 {
+    let x0 = (rect.x + 12.0).max(0.0) as u32;
+    let y0 = (rect.y + 12.0).max(top) as u32;
+    let x1 = ((rect.x + rect.width - 15.0).max(0.0) as u32).min(width.saturating_sub(3));
+    let y1 = ((rect.y + rect.height - 15.0).max(0.0) as u32).min(height.saturating_sub(3));
+    let at = |x: u32, y: u32| ((y * width + x) * 4) as usize;
+    let mut edges = 0;
+    for y in (y0..y1).step_by(3) {
+        for x in (x0..x1).step_by(3) {
+            let (i, r, d) = (at(x, y), at(x + 3, y), at(x, y + 3));
+            if (0..3).any(|c| rgba[i + c].abs_diff(rgba[r + c]) > 24 || rgba[i + c].abs_diff(rgba[d + c]) > 24) {
+                edges += 1;
+            }
+        }
+    }
+    edges
 }
 
 pub fn changed_share(a: &[u8], b: &[u8], width: u32, height: u32, rect: LayoutBox, top: f32) -> f32 {

@@ -527,6 +527,8 @@ Show the status and the error near the data. Computes must accept `null` before 
 - GLSL is strict: write floats with a dot (`1.0`), convert ints (`float(i)`), define a function before you call it, give every loop a constant bound (128 steps at most) and `break` early.\n\
 - Mouse: rotate a 3D camera with `iDrag` and move it closer with `iZoom`; y points up in 3D. Draw 3D with signed distance functions and raymarching, with light and shading, so solids look solid.\n\
 - Frame the scene: aim the camera at the center of the objects and set its distance so they all fit in the box with a margin. Frame it again after every change.\n\
+- One object is one distance function at its own position. Repeat it with `fract` or `mod` only when the user asks for many copies.\n\
+- Shadows: start the shadow ray at `p + n * 0.02` and march toward the light. A ray that starts inside the surface or goes away from the light makes everything black.\n\
 - Data that changes (`cpu()`, a series) can drive size, speed, color, branching or turbulence: the visual moves when the data moves.\n\
 - `overlay: $labels` with `view: [w, h]` draws Canvas2D commands over the shader (labels, values). Put exact numbers in `Stat`s or the overlay: a shader shows shape and motion.\n\
 - An edit that changes the shader sends the whole `@shader` block again.\n\

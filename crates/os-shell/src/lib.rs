@@ -408,6 +408,12 @@ impl SliverRuntime {
             if p.flat {
                 out.push(format!("`@shader {name}` draws one flat color: it must vary with `fragCoord`, `iTime` and its inputs"));
             }
+            if p.no_shape {
+                out.push(format!(
+                    "`@shader {name}` shows no object, only a smooth background: put the camera outside the objects, \
+looking at them, and repeat a shape with `fract` or `mod` only when many copies are asked for"
+                ));
+            }
             if p.ignores_data {
                 out.push(format!(
                     "`@shader {name}` gets `inputs` or `series`, but its pixels do not change when their values change: \

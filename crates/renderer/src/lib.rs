@@ -156,7 +156,7 @@ impl SliverFrameRenderer {
 
     /// Renders a high-resolution PNG screenshot directly on the Vulkan/DX12/Metal GPU.
     pub fn probe_shaders(&mut self, host: &mut HostCore, width: u32, height: u32) -> Result<Vec<crate::shader::ShaderProbe>> {
-        use crate::shader::{ShaderProbe, changed_share, is_flat, with_other_data, with_other_pointer};
+        use crate::shader::{ShaderProbe, changed_share, edge_count, is_flat, with_other_data, with_other_pointer};
         self.atlas.set_raster_scale(1.0);
         let guest_w = width - history_width(&host.chrome.history, width as f32) as u32;
         self.layout.scroll_y = host.chrome.scroll_y;
@@ -181,7 +181,10 @@ impl SliverFrameRenderer {
             };
             let ignores_data = d.inputs + d.series > 0 && still(with_other_data(&d))?;
             let ignores_pointer = d.reads_pointer && still(with_other_pointer(&d))?;
-            probes.push(ShaderProbe { name: d.name.clone(), flat, ignores_data, ignores_pointer });
+            // A 3D scene moved with the mouse has object outlines; a smooth background alone means
+            // the camera misses the objects or sits inside them.
+            let no_shape = d.reads_pointer && !flat && edge_count(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT) < 12;
+            probes.push(ShaderProbe { name: d.name.clone(), flat, no_shape, ignores_data, ignores_pointer });
         }
         Ok(probes)
     }
