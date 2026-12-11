@@ -929,7 +929,7 @@ fn workspace_report(rt: &SliverRuntime) -> serde_json::Value {
             let name = sliver_renderer::shader::shader_name(n, &rt.host.state);
             let iface = sliver_renderer::shader::interface_of(n);
             let code = arena.shaders.get(&name).map(|d| d.code.as_str()).unwrap_or("");
-            let mouse = ["iMouse", "iDrag", "iZoom"].iter().any(|k| code.contains(k));
+            let mouse = ["iMouse", "iDrag", "iZoom", "slOrbitCamera"].iter().any(|k| code.contains(k));
             serde_json::json!({
                 "name": name,
                 "inputs": iface.values,

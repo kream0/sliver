@@ -190,8 +190,20 @@ root = Shader(name: "cell", inputs: {cpu: $cpu}, series: {cores: $cores}, height
 ```
 
 - **Inputs:** each `inputs` key becomes a GLSL function (`cpu()`), each `series` key two functions (`cores(i)`, `cores_len()`). The shader also gets `iResolution`, `iTime`, `iMouse`, `iDrag` (pixels dragged in the box) and `iZoom` (the wheel). `overlay` draws Canvas2D commands over the shader.
-- **Checks:** naga compiles the GLSL before the GPU sees it. A compile error, a missing `@shader` or a GPU refusal becomes a workspace problem with the line in the shader, and the repair round sends it to the model. `sliver check --live` also reports a shader that draws one flat color.
-- **Window:** a visible shader is redrawn about every 16 ms. When frames take more than 150 ms four times in a row, the window stops the animation; a click in the shader starts it again.
+- **Helpers:** the prelude gives tested GLSL functions, so the model calls them instead of rewriting distance formulas:
+  - shapes: `slSphere`, `slBox`, `slRoundBox`, `slTorus`, `slCylinder`, `slCapsule`, `slOctahedron`, `slPyramid`, `slCone`;
+  - operations: `slSmoothUnion`, `slRot`;
+  - noise: `slNoise`, `slFbm`;
+  - camera: `slOrbitCamera(fragCoord, target, distance, ro, rd)`, turned by a drag and moved closer by the wheel.
+- **Compile checks:** naga compiles the GLSL before the GPU sees it. A compile error, a missing `@shader` or a GPU refusal becomes a workspace problem with the line in the shader. The repair round sends it to the model.
+- **Pixel checks:** after a generation, the host renders each shader offscreen, then again with other input values and after a drag and a wheel step. It reports these cases as problems, and the repair round sends them to the model:
+  - the shader draws one flat color;
+  - the shader gets data, but its pixels do not change when the data changes;
+  - the shader reads the mouse, but a drag or the wheel does not change its pixels;
+  - a 3D scene moved with the mouse shows no object outline, only a smooth background.
+
+  The window, `sliver stream`, `sliver chain` and `sliver check --live` run these checks.
+- **Window:** a visible shader is redrawn about every 16 ms. When frames take more than 150 ms four times in a row, the window stops the animation; a click in the shader starts it again. The window log gives the frame time every 10 s while a shader runs.
 - **Headless:** `sliver render` draws shaders at `iTime` = 2 s (`--time <s>` to change it).
 
 ### What leaves the machine, and what is stored
@@ -226,11 +238,11 @@ sliver fold workspace.openui                  # the workspace with one statement
 sliver chain --out DIR "3d sphere" "3d cube" "add a cube on top of it"     # multi-turn session: vN.openui + history.json
 sliver render --history DIR/history.json --out shot.png                     # a session with its history column
 
-python3 -I scripts/eval-prompts.py --bin ~/.cargo/bin/sliver --out DIR   # 8 single prompts
+python3 -I scripts/eval-prompts.py --bin ~/.cargo/bin/sliver --out DIR   # 9 single prompts
 python3 -I scripts/eval-chains.py --bin ~/.cargo/bin/sliver --out DIR --runs 5   # multi-turn edit chains
 ```
 
-The evaluations call the AI provider for real and use credit: `eval-chains.py` with 5 runs sends about 60 requests, `eval-prompts.py` about 15.
+The evaluations call the AI provider for real and use credit: `eval-chains.py` with 5 runs sends about 70 requests (4 scenarios), `eval-prompts.py` about 15. Their checks read the workspace text and the pixel checks above; they do not judge how a visual looks, so look at the rendered PNGs too.
 
 `reports/` holds the research on context management behind the version and history design.
 
