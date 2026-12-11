@@ -82,6 +82,8 @@ pub struct GlyphAtlas {
     /// Physical pixels per logical pixel. Glyphs are rasterized at `px_size * raster_scale`;
     /// their metrics stay in logical pixels, so the layout does not change and the text stays sharp.
     raster_scale: f32,
+    /// A glyph found no room: the next frame starts from an empty atlas.
+    overflowed: bool,
 }
 
 impl Default for GlyphAtlas {
@@ -92,13 +94,13 @@ impl Default for GlyphAtlas {
 
 impl GlyphAtlas {
     pub fn new() -> Self {
-        let sans_regular = load_first_available_font(&[
+        let sans_regular = load_first_available_font(400.0, &[
             "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/System/Library/Fonts/SFNS.ttf",
             "C:\\Windows\\Fonts\\segoeui.ttf",
         ]);
-        let sans_bold = load_first_available_font(&[
+        let sans_bold = load_first_available_font(590.0, &[
             "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
             "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -106,7 +108,7 @@ impl GlyphAtlas {
             "C:\\Windows\\Fonts\\segoeuib.ttf",
         ])
         .or_else(|| sans_regular.clone());
-        let mono = load_first_available_font(&[
+        let mono = load_first_available_font(400.0, &[
             "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
             "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Medium.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -126,6 +128,7 @@ impl GlyphAtlas {
             row_height: 0,
             dirty: true,
             raster_scale: 1.0,
+            overflowed: false,
         }
     }
 
@@ -137,12 +140,25 @@ impl GlyphAtlas {
             return;
         }
         self.raster_scale = scale;
+        self.reset();
+    }
+
+    fn reset(&mut self) {
         self.cache.clear();
         self.pixels.fill(0);
         self.cursor_x = 2;
         self.cursor_y = 2;
         self.row_height = 0;
         self.dirty = true;
+        self.overflowed = false;
+    }
+
+    /// Called before each frame: a full atlas is emptied, so glyphs that found no room last
+    /// frame get one now.
+    pub fn begin_frame(&mut self) {
+        if self.overflowed {
+            self.reset();
+        }
     }
 
     pub fn has_system_fonts(&self) -> bool {
@@ -212,7 +228,7 @@ impl GlyphAtlas {
     }
 
     fn get_or_rasterize(&mut self, family: FontFamily, ch: char, px_size: f32) -> GlyphEntry {
-        let size_tenths = (px_size.clamp(8.0, 64.0) * 10.0).round() as u16;
+        let size_tenths = (px_size.clamp(4.0, 400.0) * 10.0).round() as u16;
         let key = GlyphCacheKey {
             family,
             ch,
@@ -245,6 +261,10 @@ impl GlyphAtlas {
             ..physical
         };
 
+        // A glyph without room in the atlas is not cached: it comes back after `begin_frame`.
+        if entry.width_px == 0.0 && entry.advance_x > 0.0 && self.overflowed {
+            return entry;
+        }
         self.cache.insert(key, entry);
         entry
     }
@@ -362,6 +382,7 @@ impl GlyphAtlas {
             self.row_height = 0;
         }
         if self.cursor_y + padded_h >= ATLAS_SIZE {
+            self.overflowed = true;
             return None;
         }
         let pos = (self.cursor_x, self.cursor_y);
@@ -371,11 +392,19 @@ impl GlyphAtlas {
     }
 }
 
-fn load_first_available_font(paths: &[&str]) -> Option<FontArc> {
+/// The first font found, at `weight`. A variable font (SF on macOS) gets the weight and its
+/// smallest optical size: its default instance is the tight "Display" design, made for large titles.
+fn load_first_available_font(weight: f32, paths: &[&str]) -> Option<FontArc> {
+    use ab_glyph::{FontVec, VariableFont};
     for path in paths {
         if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = FontArc::try_from_vec(bytes) {
-                return Some(font);
+            if let Ok(mut font) = FontVec::try_from_vec(bytes) {
+                if let Some(opsz) = font.variations().iter().find(|a| &a.tag == b"opsz") {
+                    let min = opsz.min_value;
+                    font.set_variation(b"opsz", min);
+                }
+                font.set_variation(b"wght", weight);
+                return Some(FontArc::new(font));
             }
         }
     }

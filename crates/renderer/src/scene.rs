@@ -123,6 +123,7 @@ pub fn compile_frame_scene(
     scene: &mut CompiledGpuScene,
 ) {
     scene.clear();
+    atlas.begin_frame();
 
     if let Some(root_id) = host.arena().root {
         emit_guest_node_recursive(

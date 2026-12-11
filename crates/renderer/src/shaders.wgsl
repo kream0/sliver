@@ -108,7 +108,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Mode 1: Subpixel-antialiased GPU Glyph Atlas sample
     if (mode == 1) {
         let cov = textureSample(glyph_tex, glyph_sampler, in.uv).r;
-        let boosted = pow(clamp(cov, 0.0, 1.0), 0.88);
+        // Light text on the dark theme looks thin and soft without hinting: its edge pixels get
+        // more coverage, as macOS font smoothing does. Dark text keeps a lighter boost.
+        let c = clamp(cov, 0.0, 1.0);
+        let lum = dot(in.color_top.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let k = mix(0.2, 0.9, lum);
+        let boosted = c * (k + 1.0) / (c * k + 1.0);
         return vec4<f32>(in.color_top.rgb, in.color_top.a * boosted);
     }
 
