@@ -92,6 +92,8 @@ cargo build --release -p sliver-os-shell
 
 # 5. Stream an intent through the 2-Tier Model Router & persist to local SQLite
 ./target/release/sliver stream "architect a multi-panel security incident triage workspace"
+# ... or edit a saved workspace, as Enter does in the window
+./target/release/sliver stream --from ~/.sliver/workspaces/3d-car-game.openui "add a speed gauge next to the score"
 
 # 6. Launch Live HTTP + Vulkan GPU Studio API (it listens on all network interfaces)
 ./target/release/sliver studio --port 7878

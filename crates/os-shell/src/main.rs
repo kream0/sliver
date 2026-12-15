@@ -22,12 +22,16 @@ async fn main() -> Result<()> {
         "bench" => run_comprehensive_benchmarks(boot_t0).await?,
         "render" => run_gpu_render_cli(&args[2..]).await?,
         "stream" => {
-            let prompt = if args.len() > 2 {
-                args[2..].join(" ")
-            } else {
-                "synthesize quant orderbook analytics workspace".to_string()
+            let mut rest: Vec<String> = args[2..].to_vec();
+            let from = rest.iter().position(|a| a == "--from").map(|i| {
+                rest.remove(i);
+                (i < rest.len()).then(|| rest.remove(i))
+            });
+            let Some(from) = from.map_or(Ok(None), |f| f.map(Some).ok_or_else(|| anyhow::anyhow!("--from needs a file"))).ok() else {
+                anyhow::bail!("--from needs a .openui file");
             };
-            run_progressive_stream_cli(&prompt).await?;
+            let prompt = if rest.is_empty() { "synthesize quant orderbook analytics workspace".to_string() } else { rest.join(" ") };
+            run_progressive_stream_cli(&prompt, from.as_deref()).await?;
         }
         "chain" => run_chain_cli(&args[2..]).await?,
         "boot" => {
@@ -445,8 +449,12 @@ async fn run_gpu_render_cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
+async fn run_progressive_stream_cli(prompt: &str, from: Option<&str>) -> Result<()> {
     let mut rt = SliverRuntime::boot_in_memory()?;
+    // an edit of a saved workspace, as Enter does in the window
+    if let Some(path) = from {
+        rt.load_openui_document(&std::fs::read_to_string(path)?);
+    }
     let t0 = Instant::now();
     let lp = plan_request(&rt, prompt);
     let (route, patches) = rt.stream_intent(&lp.first_prompt(), lp.first_tier()).await?;
@@ -1022,7 +1030,7 @@ fn print_help() {
          Usage:\n  \
            sliver bench                                         Run full hardware & sandbox benchmark suite\n  \
            sliver render [quant|security|ai-os|<file>] --out p  Render 1920x1080 Vulkan wgpu PNG frame\n  \
-           sliver stream \"<intent>\"                             Stream OpenUI Lang via 2-Tier Router + SQLite snapshot\n  \
+           sliver stream [--from FILE] \"<intent>\"               Stream OpenUI Lang via 2-Tier Router (--from: edit that workspace)\n  \
            sliver boot [--kiosk|--drm]                          Boot auto-detected OS SurfaceHost\n  \
            sliver studio [--port 7878]                          Start live HTTP + Vulkan GPU frame studio\n  \
            sliver gui [quant|security|ai-os|<file>] [--kiosk]   Open the native desktop window (empty without argument)\n  \
