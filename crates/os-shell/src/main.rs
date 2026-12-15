@@ -404,6 +404,16 @@ async fn run_gpu_render_cli(args: &[String]) -> Result<()> {
     if let Some(px) = parse_flag_u32(args, "--scroll") {
         rt.host.chrome.scroll_y = px as f32;
     }
+    // `--pointer x,y[,down]`: the pointer over the window, to see the hover and press looks.
+    if let Some(p) = parse_flag_str(args, "--pointer") {
+        let parts: Vec<&str> = p.split(',').collect();
+        if let (Some(x), Some(y)) = (parts.first().and_then(|v| v.parse().ok()), parts.get(1).and_then(|v| v.parse().ok())) {
+            rt.host.chrome.pointer = Some((x, y));
+            if parts.get(2) == Some(&"down") {
+                rt.host.chrome.pointer_down = Some((x, y));
+            }
+        }
+    }
     // Shaders are drawn at a fixed time, so two renders of a workspace match.
     rt.host.chrome.shader_time = parse_flag_str(args, "--time").and_then(|t| t.parse().ok()).unwrap_or(2.0);
 
@@ -728,6 +738,13 @@ async fn probe_interactions(rt: &mut SliverRuntime) -> serde_json::Value {
         .hit_regions
         .iter()
         .filter(|h| h.kind == WidgetKind::Button)
+        .filter(|h| {
+            !rt.host
+                .arena()
+                .nodes
+                .get(h.node_id)
+                .is_some_and(|n| sliver_renderer::interact::widget_disabled(n, &rt.host.state))
+        })
         .filter_map(|h| h.action_name.clone())
         .collect();
     buttons.dedup();
@@ -1037,6 +1054,7 @@ fn print_help() {
            sliver gui --prompt \"<intent>\"                       Open the window and stream an intent into it\n  \
            sliver gui ~/.sliver/history/<session>.json          Reopen a saved session with its versions\n  \
            sliver render --history <session.json> --out p.png   Render a session's version with its history column\n  \
+           sliver render <file> --pointer x,y[,down] --out p    Render with the pointer there (hover, press looks)\n  \
            sliver chain [--out DIR] \"<intent>\" \"<edit>\" ...     Run a multi-turn session; DIR gets vN.openui + history.json\n  \
            sliver fold <file.openui>                            Print the workspace with one statement per name\n  \
            sliver check <file.openui>                           Report a workspace's content and problems as JSON\n  \

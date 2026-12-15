@@ -116,11 +116,13 @@ pub fn plan_source(
 ) -> SourcePlan {
     if let Some(kind) = def.system.as_deref().filter(|_| def.url.trim().is_empty()) {
         return match kind {
-            "stats" => SourcePlan::Ready(PlannedRead::System {
+            "stats" | "processes" | "disk" | "gpu" => SourcePlan::Ready(PlannedRead::System {
                 kind: kind.to_string(),
                 pick: def.pick.clone(),
             }),
-            other => SourcePlan::Invalid(format!("unknown system reading \"{other}\": use \"stats\"")),
+            other => SourcePlan::Invalid(format!(
+                "unknown system reading \"{other}\": the readings are \"stats\", \"processes\", \"disk\" and \"gpu\""
+            )),
         };
     }
     if def.file.is_some() && def.url.trim().is_empty() {
@@ -390,9 +392,14 @@ async fn resolve_public(host: &str) -> Result<SocketAddr, String> {
 /// Performs a planned read and returns the picked JSON value.
 pub async fn read_source(plan: PlannedRead) -> Result<Value, String> {
     match plan {
-        PlannedRead::System { pick, .. } => {
-            let stats = crate::system_stats::read_system_stats().await?;
-            Ok(pick_path(stats, pick.as_deref()))
+        PlannedRead::System { kind, pick } => {
+            let value = match kind.as_str() {
+                "processes" => crate::system_stats::read_processes().await?,
+                "disk" => crate::system_stats::read_disks().await?,
+                "gpu" => crate::system_stats::read_gpu().await?,
+                _ => crate::system_stats::read_system_stats().await?,
+            };
+            Ok(pick_path(value, pick.as_deref()))
         }
         PlannedRead::File { path, pick } => {
             let meta = tokio::fs::metadata(&path)

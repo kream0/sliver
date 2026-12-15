@@ -142,6 +142,8 @@ sliver gui ~/.sliver/history/<session>.json # reopen a session with its versions
 
 Text fields (the command bar, the setup panel and the workspace inputs) edit like macOS fields: click to place the caret, drag or `Shift`+arrows to select, double-click for a word, triple-click for all, `Cmd+A`, `Cmd+C`, `Cmd+X`, `Cmd+V`, `Option`+arrows by word, `Cmd`+arrows to the start or the end, `Option`/`Cmd`+`Backspace` to delete a word or up to the start, `Cmd+Z` / `Cmd+Shift+Z` inside the field. A secret field never copies its value.
 
+Every control answers the pointer, the host's own and the generated ones alike: it lightens under the pointer and darkens while the button is down, and the cursor says what a click does (a hand, a text caret, a grab hand over a shader or a canvas). A control with `disabled: $key` fades, shows a not-allowed cursor and ignores clicks; the playtest and `sliver check` do not click it either. A button whose work takes time (Retry, Fix with AI) shows a moving bar until it ends.
+
 **Providers and fallback:** each request goes to the first configured provider. When it fails before its first line (HTTP error, rate limit, empty answer, 60 s without data), the next configured provider gets the same request, and a toast says so. When every provider fails, a red toast shows each error, and the prompt stays in the bar: `Enter` sends it again.
 
 **Game keys:** when the workspace reads `$keys`, the keys held down outside a text field go to it: `$keys.ArrowLeft`, `$keys.ArrowRight`, `$keys.ArrowUp`, `$keys.ArrowDown`, `$keys.Space`, `$keys.Enter`, `$keys.Shift` and the letters in lower case (`$keys.w`). A key is `true` while it is held. Keys pressed with `Cmd` stay shortcuts. The window clears `$keys` when it loses the focus.
@@ -186,8 +188,18 @@ A workspace reads real data with `@source` and asks the user for missing values 
 @source repos = { url: "https://api.github.com/user/repos", headers: { Authorization: "Bearer {secret:gh}" } }
 ```
 
-- **This computer:** `system: "stats"` reads the CPU (total and per core), the memory (used as Activity Monitor counts it) and the load average, on the machine, without network or approval. `keep: N` keeps the last N reads in `$name_history` for charts over time.
+- **This computer:** four readings, on the machine, without network or approval. `keep: N` keeps the last N reads in `$name_history` for charts over time.
+  - `system: "stats"`: the CPU (total and per core), the memory (used as Activity Monitor counts it) and the load average.
+  - `system: "processes"`: up to 100 processes (the 50 largest in memory and the 50 busiest in CPU), sorted by memory, read with `ps`.
+  - `system: "disk"`: the start volume and the other local volumes (total, used, free, percent).
+  - `system: "gpu"`: the GPU's model, cores, load (`util`, renderer, tiler) and memory in use, read from the `IOAccelerator` statistics with `ioreg` (macOS, no privilege).
 - **Setup panel:** the host draws a panel for each empty `@input` and each file source. A file can be dropped on the window.
+- **Failed sources:** the same panel lists them, each with the button its failure needs:
+  - **Retry** for a failed read: the row shows "Reading again…" while it reads, then "Failed again at 16:58:03" if it fails again;
+  - **Allow…** for a host you refused: the approval comes back;
+  - **Fix with AI** for a source the workspace defines wrong (an unknown `system:` reading, an `http://` URL): a retry cannot help, so the model gets the problem and fixes the definition.
+
+  **Hide** closes the panel until the list of failures changes.
 - **Network:** a source reads HTTPS `GET` JSON or CSV. The host refuses private and loopback addresses, and asks before the first request to each host.
 - **Secrets:** a `secret: true` value stays in memory. The host sends it only in a header, and only to its `host`.
 - **Automatic repairs:** when an API refuses a request (HTTP 4xx), the model gets the source name and the status code, once per source. When loaded data makes a widget fail, the model gets the error messages without their quoted parts, once per window.
@@ -267,6 +279,7 @@ sliver fold workspace.openui                  # the workspace with one statement
 sliver play workspace.openui --out shot.png   # playtest report, then the pixel checks and a PNG after the play
 sliver chain --out DIR "3d sphere" "3d cube" "add a cube on top of it"     # multi-turn session: vN.openui + history.json
 sliver render --history DIR/history.json --out shot.png                     # a session with its history column
+sliver render workspace.openui --pointer 118,128,down --out shot.png        # the hover (or press) look under the pointer
 
 python3 -I scripts/eval-prompts.py --bin ~/.cargo/bin/sliver --out DIR   # 9 single prompts
 python3 -I scripts/eval-chains.py --bin ~/.cargo/bin/sliver --out DIR --runs 5   # multi-turn edit chains

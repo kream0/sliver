@@ -11,7 +11,7 @@
 use crate::SliverRuntime;
 use serde_json::{Map, Value};
 use sliver_ai_bridge::sources::{PlannedRead, SourcePlan, plan_source, secrets_used, source_host_in};
-use sliver_host_core::{CapabilityDecision, CapabilityRequest, SetupField, SetupFieldKind};
+use sliver_host_core::{CapabilityDecision, CapabilityRequest, SetupError, SetupErrorKind, SetupField, SetupFieldKind};
 use sliver_ui_dsl::{WidgetKind, normalize_pointer_root};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -34,6 +34,15 @@ struct SourceRun {
 }
 
 #[derive(Debug, Default)]
+struct Retry {
+    tries: u32,
+    /// Local time of the last failure after a retry.
+    failed_at: String,
+    /// The error shown before the read started again (a read in flight has none).
+    message: String,
+}
+
+#[derive(Debug, Default)]
 pub struct SourceManager {
     runs: BTreeMap<String, SourceRun>,
     approved_hosts: BTreeSet<String>,
@@ -45,6 +54,12 @@ pub struct SourceManager {
     secret_hosts: BTreeMap<String, String>,
     /// Needs signature when the user chose "Later" in the setup panel.
     hidden_for: Option<String>,
+    /// Sources the user asked to read again.
+    retries: BTreeMap<String, Retry>,
+    /// Sources an AI fix runs for.
+    fixing: BTreeSet<String>,
+    /// Host each refused source reads, by source name.
+    refused: BTreeMap<String, String>,
 }
 
 impl SourceManager {
@@ -53,20 +68,50 @@ impl SourceManager {
     pub fn reset_runs(&mut self) {
         self.runs.clear();
         self.hidden_for = None;
+        self.retries.clear();
+        self.fixing.clear();
     }
 
-    pub fn retry(&mut self, name: &str) {
+    /// Reads the source again at the next turn of the loop.
+    fn restart(&mut self, name: &str) {
         if let Some(run) = self.runs.get_mut(name) {
             run.started = None;
             run.seen = None;
             run.next_due = None;
         }
-        self.denied_hosts.clear();
+    }
+
+    /// The user clicked Retry: the row stays, busy, until the read ends.
+    pub fn retry(&mut self, runtime: &SliverRuntime, name: &str) {
+        self.restart(name);
+        let message = runtime.host.state.get(&format!("{name}_error")).and_then(Value::as_str).unwrap_or_default();
+        let retry = self.retries.entry(name.to_string()).or_default();
+        retry.tries += 1;
+        if !message.is_empty() {
+            retry.message = message.to_string();
+        }
+    }
+
+    /// The user clicked Allow on a refused host: the approval modal comes back.
+    pub fn allow_again(&mut self, name: &str) {
+        if let Some(host) = self.refused.remove(name) {
+            self.denied_hosts.remove(&host);
+        }
+    }
+
+    /// An AI fix of the source's definition started.
+    pub fn start_fix(&mut self, name: &str) {
+        self.fixing.insert(name.to_string());
+    }
+
+    /// The fix ended without a new workspace (the stream failed or was stopped).
+    pub fn end_fixes(&mut self) {
+        self.fixing.clear();
     }
 
     pub fn set_file(&mut self, name: &str, path: PathBuf) {
         self.files.insert(name.to_string(), path);
-        self.retry(name);
+        self.restart(name);
     }
 
     pub fn secret_host(&self, name: &str) -> Option<&str> {
@@ -133,6 +178,7 @@ impl SourceManager {
                     history.drain(..extra);
                     values.insert(key, Value::Array(history));
                 }
+                self.retries.remove(name);
                 values.insert(name.to_string(), data);
                 values.insert(format!("{name}_status"), "ok".into());
                 values.insert(format!("{name}_error"), "".into());
@@ -148,6 +194,10 @@ impl SourceManager {
                     && runtime.host.state.get(&format!("{name}_error")).and_then(Value::as_str) == Some(message.as_str());
                 if !same {
                     eprintln!("SLIVER sources: {name} failed: {message}");
+                }
+                if let Some(retry) = self.retries.get_mut(name) {
+                    retry.failed_at = local_time();
+                    retry.message = message.clone();
                 }
                 values.insert(format!("{name}_status"), "error".into());
                 values.insert(format!("{name}_error"), message.into());
@@ -168,7 +218,7 @@ impl SourceManager {
         }
 
         let mut fields: Vec<SetupField> = Vec::new();
-        let mut errors: Vec<(String, String)> = Vec::new();
+        let mut errors: Vec<SetupError> = Vec::new();
         let mut status = Map::new();
         let mut starts = Vec::new();
         let mut next: Option<Instant> = None;
@@ -304,14 +354,17 @@ impl SourceManager {
                     set_status(&mut status, runtime, name, "waiting", "Waiting for a file");
                 }
                 SourcePlan::Invalid(reason) => {
-                    errors.push((name.clone(), reason.clone()));
+                    let mut row = SetupError::new(name, &reason, SetupErrorKind::Definition);
+                    row.busy = self.fixing.contains(name);
+                    errors.push(row);
                     set_status(&mut status, runtime, name, "error", &reason);
                 }
                 SourcePlan::Ready(read) => {
                     if let Some(host) = read.host().map(str::to_string) {
                         if self.denied_hosts.contains(&host) {
                             let reason = format!("you refused access to {host}");
-                            errors.push((name.clone(), reason.clone()));
+                            self.refused.insert(name.clone(), host.clone());
+                            errors.push(SetupError::new(name, &reason, SetupErrorKind::Refused));
                             set_status(&mut status, runtime, name, "error", &reason);
                             continue;
                         }
@@ -324,6 +377,10 @@ impl SourceManager {
                     let fp = read.fingerprint();
                     let run = self.runs.entry(name.clone()).or_default();
                     if run.in_flight {
+                        // A read the user asked for keeps its row, busy, so the click shows an effect.
+                        if self.retries.contains_key(name) {
+                            errors.push(self.retry_row(runtime, name, true));
+                        }
                         continue;
                     }
                     let changed = run.started.as_deref() != Some(fp.as_str());
@@ -351,19 +408,15 @@ impl SourceManager {
                         run.next_due = None;
                         starts.push((name.clone(), fp, read));
                         set_status(&mut status, runtime, name, "loading", "");
-                    } else {
-                        if runtime.host.state.get(&format!("{name}_status")).and_then(Value::as_str) == Some("error") {
-                            let message = runtime
-                                .host
-                                .state
-                                .get(&format!("{name}_error"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("failed")
-                                .to_string();
-                            errors.push((name.clone(), message));
+                        if self.retries.contains_key(name) {
+                            errors.push(self.retry_row(runtime, name, true));
                         }
+                    } else {
                         if let Some(d) = run.next_due {
                             wake(d, &mut next);
+                        }
+                        if runtime.host.state.get(&format!("{name}_status")).and_then(Value::as_str) == Some("error") {
+                            errors.push(self.retry_row(runtime, name, false));
                         }
                     }
                 }
@@ -388,6 +441,39 @@ impl SourceManager {
             self.hidden_for = None;
         }
         (starts, next)
+    }
+
+    /// The row of a failed read: its last message, and what the retries gave.
+    fn retry_row(&self, runtime: &SliverRuntime, name: &str, busy: bool) -> SetupError {
+        let retry = self.retries.get(name);
+        let message = runtime
+            .host
+            .state
+            .get(&format!("{name}_error"))
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .or(retry.map(|r| r.message.as_str()).filter(|m| !m.is_empty()))
+            .unwrap_or("failed");
+        // "HTTP 404 Not Found: {json}": the status on the row, the API's own message under it
+        let (head, api_message) = match message.split_once(": {") {
+            Some((head, body)) => {
+                let body = format!("{{{body}");
+                let said = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("message").or(v.get("error")).and_then(Value::as_str).map(str::to_string));
+                (head, said)
+            }
+            None => (message, None),
+        };
+        let mut row = SetupError::new(name, head, SetupErrorKind::Read);
+        row.busy = busy;
+        row.note = match retry {
+            _ if busy => "Reading again…".to_string(),
+            Some(r) if !r.failed_at.is_empty() && r.tries > 1 => format!("Failed again at {} ({} retries).", r.failed_at, r.tries),
+            Some(r) if !r.failed_at.is_empty() => format!("Failed again at {}.", r.failed_at),
+            _ => api_message.map(|m| format!("The API says: {m}")).unwrap_or_default(),
+        };
+        row
     }
 
     fn ask_approval(&mut self, runtime: &mut SliverRuntime, host: &str, name: &str, read: &PlannedRead) {
@@ -452,7 +538,7 @@ fn is_empty(v: Option<&Value>) -> bool {
 
 fn needs_signature(setup: &sliver_host_core::SetupPanel) -> String {
     let mut sig: Vec<String> = setup.fields.iter().map(|f| f.key.clone()).collect();
-    sig.extend(setup.errors.iter().map(|(n, m)| format!("{n}:{m}")));
+    sig.extend(setup.errors.iter().map(|e| format!("{}:{}", e.name, e.message)));
     sig.join("|")
 }
 

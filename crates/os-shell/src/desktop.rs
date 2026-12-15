@@ -47,7 +47,7 @@ use winit::{
     event::MouseScrollDelta,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, NamedKey},
-    window::{Fullscreen, Window, WindowAttributes, WindowId},
+    window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId},
 };
 
 /// Longest error text shown in the command bar; the full error goes to stderr.
@@ -112,6 +112,8 @@ pub struct DesktopKioskWindowApp {
     renderer: Option<SliverFrameRenderer>,
     /// Cursor position in logical pixels, the unit of the layout and the hit regions.
     cursor_pos: (f32, f32),
+    /// What the pointer is over: a redraw only when it changes, and the cursor it shows.
+    hover: (String, CursorIcon),
     modifiers: ModifiersState,
     /// Slider under a held left button: cursor moves update its value.
     dragging_slider: Option<HitRegion>,
@@ -212,6 +214,7 @@ impl DesktopKioskWindowApp {
             surface_config: None,
             renderer: None,
             cursor_pos: (0.0, 0.0),
+            hover: (String::new(), CursorIcon::Default),
             modifiers: ModifiersState::empty(),
             dragging_slider: None,
             canvas_drag: None,
@@ -630,17 +633,59 @@ impl DesktopKioskWindowApp {
             }
             self.click_in_field(cx, cy, fresh);
         } else if let Some(i) = g.retry.iter().position(|b| b.contains(cx, cy)) {
-            if let Some((name, _)) = self.runtime.host.chrome.setup.errors.get(i).cloned() {
-                self.sources.retry(&name);
-                self.set_status(format!("Retrying {name}…"));
+            if let Some(e) = self.runtime.host.chrome.setup.errors.get(i).cloned() {
+                self.on_source_error_button(&e);
             }
         } else if !setup.fields.is_empty() && g.connect.contains(cx, cy) {
             self.submit_setup();
-        } else if !setup.fields.is_empty() && g.later.contains(cx, cy) {
+        } else if g.later.contains(cx, cy) {
             self.sources.hide_panel(&mut self.runtime);
         }
         self.request_redraw();
         true
+    }
+
+    /// The button of a failed source: read again, ask for the host again, or let the AI fix the
+    /// source's definition. A busy row ignores the click: its button already shows the work.
+    fn on_source_error_button(&mut self, e: &sliver_host_core::SetupError) {
+        use sliver_host_core::SetupErrorKind;
+        if e.busy {
+            return;
+        }
+        match e.kind {
+            SetupErrorKind::Read => {
+                println!("SLIVER sources: retry of {} asked", e.name);
+                self.sources.retry(&self.runtime, &e.name);
+            }
+            SetupErrorKind::Refused => self.sources.allow_again(&e.name),
+            SetupErrorKind::Definition => {
+                if self.runtime.host.chrome.stream_active {
+                    return;
+                }
+                let problems: Vec<String> = self
+                    .runtime
+                    .workspace_problems()
+                    .into_iter()
+                    .filter(|p| p.starts_with(&format!("`@source {}`", e.name)))
+                    .collect();
+                if problems.is_empty() {
+                    self.set_alert(format!("{}: nothing the AI can fix was found", e.name), 1);
+                    return;
+                }
+                for p in &problems {
+                    println!("SLIVER desktop: source problem: {p}");
+                }
+                self.sources.start_fix(&e.name);
+                if let Some(row) = self.runtime.host.chrome.setup.errors.iter_mut().find(|r| r.name == e.name) {
+                    row.busy = true;
+                }
+                self.repairing = Some(problems.len());
+                self.set_status(format!("The AI fixes the definition of {}…", e.name));
+                self.start_stream(crate::repair_prompt(&problems), true);
+            }
+        }
+        // the next loop turn starts the read or the modal, and the row shows it
+        let _ = self.run_sources();
     }
 
     /// Stores what the user typed in the setup panel: plain values in the state, secrets in the
@@ -918,6 +963,11 @@ impl DesktopKioskWindowApp {
         if !matches!(hit.kind, WidgetKind::Input | WidgetKind::CommandBar) {
             self.unfocus();
         }
+        if self.node_of(&hit).is_some_and(|n| sliver_renderer::interact::widget_disabled(n, &self.runtime.host.state)) {
+            self.unfocus();
+            self.request_redraw();
+            return;
+        }
 
         match hit.kind {
             WidgetKind::Input | WidgetKind::CommandBar => {
@@ -976,6 +1026,145 @@ impl DesktopKioskWindowApp {
             }
             _ => self.request_redraw(),
         }
+    }
+
+    /// What the pointer is over, as a key and the cursor it shows. The key changes when the hovered
+    /// control (or tab, or list row) changes, so the window redraws only then.
+    fn hover_target(&mut self) -> (String, CursorIcon) {
+        let Some((cx, cy)) = self.runtime.host.chrome.pointer else {
+            return (String::new(), CursorIcon::Default);
+        };
+        let chip = self.chip_at(cx, cy);
+        let chrome = &self.runtime.host.chrome;
+        let (vw, vh) = self.logical_viewport();
+        let pointer = |key: String| (key, CursorIcon::Pointer);
+        if chrome.pending_modal.is_some() {
+            let (deny, approve) = capability_modal_buttons(vw, vh);
+            return match (deny.contains(cx, cy), approve.contains(cx, cy)) {
+                (true, _) => pointer("modal-deny".into()),
+                (_, true) => pointer("modal-approve".into()),
+                _ => (String::new(), CursorIcon::Default),
+            };
+        }
+        let bar = host_command_bar_rect(vw);
+        if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && bar.contains(cx, cy) {
+            if let Some(i) = chip {
+                return pointer(format!("chip-{i}"));
+            }
+            return ("bar".into(), CursorIcon::Text);
+        }
+        if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && history_button_rect(vw).contains(cx, cy) {
+            return pointer("history-button".into());
+        }
+        if let Some(g) = history_geometry(&chrome.history, vw, vh).filter(|g| g.panel.contains(cx, cy)) {
+            if g.close.contains(cx, cy) {
+                return pointer("history-close".into());
+            }
+            for (key, b) in [("history-restore", g.restore), ("history-latest", g.latest)] {
+                if b.is_some_and(|b| b.contains(cx, cy)) {
+                    return pointer(key.into());
+                }
+            }
+            if let Some(c) = g.cards.iter().find(|c| c.card.contains(cx, cy)) {
+                if c.rerun.contains(cx, cy) || c.edit.contains(cx, cy) {
+                    let icon = if chrome.stream_active { CursorIcon::NotAllowed } else { CursorIcon::Pointer };
+                    return (format!("history-card-{}-{}", c.index, c.rerun.contains(cx, cy)), icon);
+                }
+                return pointer(format!("history-card-{}", c.index));
+            }
+            return ("history".into(), CursorIcon::Default);
+        }
+        let setup = &chrome.setup;
+        if setup.is_visible() {
+            let w = vw - history_width(&chrome.history, vw);
+            let g = setup_panel_geometry(w, vh, setup.fields.len(), setup.errors.len());
+            if g.panel.contains(cx, cy) {
+                if let Some(i) = g.fields.iter().position(|b| b.contains(cx, cy)) {
+                    return (format!("setup-field-{i}"), CursorIcon::Text);
+                }
+                if let Some(i) = g.retry.iter().position(|b| b.contains(cx, cy)) {
+                    let e = &setup.errors[i];
+                    let blocked = e.busy
+                        || (e.kind == sliver_host_core::SetupErrorKind::Definition && chrome.stream_active);
+                    let icon = if blocked { CursorIcon::NotAllowed } else { CursorIcon::Pointer };
+                    return (format!("setup-error-{i}-{}", e.busy), icon);
+                }
+                if g.later.contains(cx, cy) {
+                    return pointer("setup-later".into());
+                }
+                if !setup.fields.is_empty() && g.connect.contains(cx, cy) {
+                    return pointer("setup-connect".into());
+                }
+                return ("setup".into(), CursorIcon::Default);
+            }
+        }
+        if cy < TRUSTED_CHROME_HEIGHT {
+            return (String::new(), CursorIcon::Default);
+        }
+        let Some(hit) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.layout.hit_regions.iter().rev().find(|h| h.rect.contains(cx, cy)).cloned())
+        else {
+            return (String::new(), CursorIcon::Default);
+        };
+        let disabled = self
+            .node_of(&hit)
+            .is_some_and(|n| sliver_renderer::interact::widget_disabled(n, &self.runtime.host.state));
+        let id = format!("{:?}", hit.node_id);
+        if disabled {
+            return (format!("w-{id}-off"), CursorIcon::NotAllowed);
+        }
+        match hit.kind {
+            WidgetKind::Input | WidgetKind::CommandBar => (format!("w-{id}"), CursorIcon::Text),
+            WidgetKind::Tabs => {
+                let n = self
+                    .node_of(&hit)
+                    .and_then(|n| match n.args.first() {
+                        Some(sliver_ui_dsl::PropValue::List(l)) => Some(l.len().max(1)),
+                        _ => None,
+                    })
+                    .unwrap_or(1) as f32;
+                let tab = ((cx - hit.rect.x - 4.0) / ((hit.rect.width - 8.0) / n)).floor();
+                if cy <= hit.rect.y + 34.0 {
+                    (format!("w-{id}-tab-{tab}"), CursorIcon::Pointer)
+                } else {
+                    (String::new(), CursorIcon::Default)
+                }
+            }
+            WidgetKind::List => {
+                let row = ((cy - hit.rect.y - 8.0) / 28.0).floor();
+                (format!("w-{id}-row-{row}"), CursorIcon::Pointer)
+            }
+            WidgetKind::Shader | WidgetKind::Canvas2D => {
+                let grabbing = self.shader_drag.is_some() || self.canvas_drag.is_some();
+                (format!("w-{id}"), if grabbing { CursorIcon::Grabbing } else { CursorIcon::Grab })
+            }
+            _ => (format!("w-{id}"), CursorIcon::Pointer),
+        }
+    }
+
+    /// Redraws when the hovered control changes, and sets the cursor it calls for.
+    fn update_hover(&mut self) {
+        let target = self.hover_target();
+        if target == self.hover {
+            return;
+        }
+        if target.1 != self.hover.1 {
+            if let Some(w) = &self.window {
+                w.set_cursor(target.1);
+            }
+        }
+        self.hover = target;
+        self.request_redraw();
+    }
+
+    fn chip_at(&mut self, cx: f32, cy: f32) -> Option<usize> {
+        let (vw, _) = self.logical_viewport();
+        let bar = host_command_bar_rect(vw);
+        let renderer = self.renderer.as_mut()?;
+        let s = sliver_renderer::field::bar_suggestions(&self.runtime.host.chrome, &mut renderer.atlas, bar)?;
+        s.chips.iter().find(|(b, _)| b.contains(cx, cy)).map(|(_, i)| *i)
     }
 
     fn shader_name_of(&self, hit: &HitRegion) -> Option<String> {
@@ -1799,6 +1988,7 @@ impl DesktopKioskWindowApp {
     /// half-applied answer never stays. `applied`: lines of the failed answer reached the screen.
     fn turn_failed(&mut self, applied: bool) {
         self.repairing = None;
+        self.sources.end_fixes();
         self.build = None;
         let (before, cleared) = match self.turn.take() {
             // A new workspace cleared the screen before its stream.
@@ -2223,7 +2413,11 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
             }
             Instant::now() + Duration::from_millis(250)
         });
-        let next = [timers, sources, repairs, shader, progress].into_iter().flatten().min();
+        let busy = self.runtime.host.chrome.setup.errors.iter().any(|e| e.busy).then(|| {
+            self.request_redraw();
+            Instant::now() + Duration::from_millis(33)
+        });
+        let next = [timers, sources, repairs, shader, progress, busy].into_iter().flatten().min();
         match next {
             Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -2282,6 +2476,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 // winit gives physical pixels; the hit regions are in logical pixels.
                 let scale = self.scale_factor();
                 self.cursor_pos = ((position.x / scale) as f32, (position.y / scale) as f32);
+                self.runtime.host.chrome.pointer = Some(self.cursor_pos);
+                self.update_hover();
                 if let Some(hit) = self.dragging_slider.clone() {
                     self.apply_slider(&hit, self.cursor_pos.0);
                 }
@@ -2301,6 +2497,10 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                         self.canvas_engaged = None;
                     }
                 }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.runtime.host.chrome.pointer = None;
+                self.update_hover();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -2322,8 +2522,17 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 button: MouseButton::Left,
                 ..
             } => match state {
-                ElementState::Pressed => self.on_left_press(),
-                ElementState::Released => self.on_left_release(),
+                ElementState::Pressed => {
+                    self.runtime.host.chrome.pointer_down = Some(self.cursor_pos);
+                    self.on_left_press();
+                    self.request_redraw();
+                }
+                ElementState::Released => {
+                    self.runtime.host.chrome.pointer_down = None;
+                    self.on_left_release();
+                    self.update_hover();
+                    self.request_redraw();
+                }
             },
             WindowEvent::KeyboardInput { event, .. } => {
                 self.track_game_key(&event);
@@ -2371,6 +2580,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
                 if !self.shader_paused {
                     self.runtime.host.chrome.shader_time = self.opened_at.elapsed().as_secs_f32();
                 }
+                self.runtime.host.chrome.ui_time = self.opened_at.elapsed().as_secs_f32();
                 if let (Some(surface), Some(cfg), Some(renderer)) = (
                     &self.surface,
                     &self.surface_config,

@@ -70,6 +70,15 @@ impl McpClientHub {
         self.servers.insert(name.into(), config);
     }
 
+    /// True when `server` is connected and, for a server whose tools are known, offers `tool`.
+    pub fn offers_tool(&self, server: &str, tool: &str) -> bool {
+        let Some(cfg) = self.servers.get(server) else {
+            return false;
+        };
+        let known: Vec<&McpToolDescriptor> = self.discovered_tools.iter().filter(|t| t.server == server).collect();
+        !matches!(cfg, McpServerConfig::BuiltinSystem) && known.is_empty() || known.iter().any(|t| t.name == tool)
+    }
+
     pub fn discovered_tools(&self) -> &[McpToolDescriptor] {
         &self.discovered_tools
     }

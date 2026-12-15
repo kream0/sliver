@@ -195,3 +195,15 @@ fn a_workspace_with_a_source_gets_no_blind_rounds() {
     let mut lp = BuildLoop::new("weather", false);
     assert!(matches!(lp.after("v1", &goals, &r, false), Step::Finish { revert: None }));
 }
+
+#[test]
+fn a_disabled_button_is_not_clicked_by_the_play() {
+    const GAME: &str = r#"@meta { title: "Counter" }
+@state { running: true, n: 0 }
+root = Stack(children: [Button("Start", @start, "primary", disabled: $running), Button("Add", @add), Text($n)])
+@action start() = { $n = 100; $running = true }
+@action add() = $n = $n + 1
+"#;
+    let (report, _) = sliver_os_shell::playtest::playtest(GAME).expect("play");
+    assert!(report.facts.iter().any(|f| f.contains("\"Start\"") && f.contains("disabled now")), "{:?}", report.facts);
+}

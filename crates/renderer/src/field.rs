@@ -84,14 +84,19 @@ pub fn bar_suggestions(chrome: &TrustedHostChromeState, atlas: &mut GlyphAtlas, 
 }
 
 fn fit_with_ellipsis(atlas: &mut GlyphAtlas, text: &str, room: f32) -> String {
-    if atlas.measure_width(text, BAR_TEXT_SIZE, FIELD_FAMILY) <= room {
+    fit_text(atlas, text, BAR_TEXT_SIZE, room, FIELD_FAMILY)
+}
+
+/// `text` cut with "…" so that it fits in `room` pixels.
+pub fn fit_text(atlas: &mut GlyphAtlas, text: &str, size: f32, room: f32, family: crate::text::FontFamily) -> String {
+    if atlas.measure_width(text, size, family) <= room {
         return text.to_string();
     }
     let mut chars: Vec<char> = text.chars().collect();
     while !chars.is_empty() {
         chars.pop();
         let t = format!("{}…", chars.iter().collect::<String>().trim_end());
-        if atlas.measure_width(&t, BAR_TEXT_SIZE, FIELD_FAMILY) <= room {
+        if atlas.measure_width(&t, size, family) <= room {
             return t;
         }
     }

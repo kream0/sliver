@@ -107,7 +107,7 @@ pub static NATIVE_CATALOG: [WidgetSpec; 31] = [
         kind: WidgetKind::Button,
         name: "Button",
         category: "control",
-        signature: "Button(label: str, action?: @action_name, variant?: \"primary\"|\"ghost\"|\"danger\"|\"success\"|\"warning\", color?: css_color)",
+        signature: "Button(label: str, action?: @action_name, variant?: \"primary\"|\"ghost\"|\"danger\"|\"success\"|\"warning\", color?: css_color, disabled?: bool|$ptr)",
         a11y_role: "Button",
         summary: "Interactive button triggering local @action or gated MCP tool",
     },
@@ -472,6 +472,11 @@ alternatives in `next`.\n\
 - When the request is about real or personal data (an API, a feed, prices, weather, the user's file or account), \
 declare a `@source` and never invent that data.\n\
 - Every control must do something: a toggle that should animate needs an `@every` timer that reads it.\n\
+- The host gives every control its feedback (hover, press, cursor). `disabled: $key` (or a short expression) on a Button, \
+Input, Slider, Toggle, Checkbox or Select fades it and ignores clicks: disable a control while its action does not apply \
+(Start while a run goes on, Next on the last page, Save with nothing to save) instead of hiding it or letting a click do nothing.\n\
+- Controls are widgets: never draw a button, a slider or a menu inside a shader or a canvas, the host cannot make it react. \
+Put the controls next to the view; a shader may still light up its own objects under `iMouse`.\n\
 - For a game or a simulation (something the user plays or watches move), put `goals` in `@meta`: 3 to 6 short checks a user can see on screen (\"the arrow keys steer the car\"). The host then plays each version and sends you what it saw, round by round, until the goals are met.\n\
 - Every `$pointer` a widget reads is a key of `@state` or the target of a `@compute`.\n\
 - Derive values with `@compute` (`@compute open_ct = $tasks.filter(t => !t.done).length`), not with paths like `$tasks.length`.\n\
@@ -510,6 +515,13 @@ never a fragment such as `{$query}` holding `a=1&b=2`. Use the parameter names t
 `$sys.mem_percent`, `$sys.load` ([1, 5, 15] minutes). `every` may be 1 s here. `keep: N` keeps the last N reads in \
 `$sys_history` (oldest first), for a chart over time: `@compute cpu_series = ($sys_history || []).map(s => s.cpu)`. \
 For CPU, memory or load of this machine, always use this source: never invent or simulate them.\n\
+- Other readings of this computer, also local: `{ system: \"processes\", every: 3 }` gives up to 100 processes \
+(the 50 largest in memory and the 50 busiest in CPU), sorted by memory: `[{ pid, name, cpu, mem_mb, mem_gb, mem_percent }]`. \
+`{ system: \"disk\", every: 30 }` gives the volumes: `[{ mount, name, total_gb, used_gb, free_gb, percent }]` (the start \
+volume has `mount: \"/\"`). `{ system: \"gpu\", every: 1, keep: 60 }` gives one object (macOS): \
+`{ model, cores, util, renderer, tiler, mem_used_gb, mem_alloc_gb }` (`util` in percent; the memory is shared with the CPU). \
+These four are the only `system:` readings; nothing else of this computer can be read (no temperature, no power, no network). \
+A reading that fails sets `$name_status` to \"error\": show its `$name_error` where its data would be.\n\
 - `@input base = { label: \"Base currency\", placeholder: \"EUR\" }`: the host asks the user for it while it is empty. \
 Do not build your own form for an `@input`.\n\
 - Keys: `@input gh = { label: \"GitHub token\", secret: true, host: \"api.github.com\" }`, used only in a header: \
@@ -622,7 +634,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
 @meta { title: \"Lane racer\", goals: [\"the arrow keys move the car between the lanes\", \"blocks come down the road faster and faster\", \"hitting a block ends the run and shows the score\", \"Start begins a new run\"], next: [\"Add a night mode with headlights\", \"Add coins to collect\", \"Make the road curve\"] }\n\
 @state { x: 0, obs: [], score: 0, best: 0, speed: 8, travel: 0, running: false, crashed: false, last: 0, spawn: 0 }\n\
 root = Stack(children: [hud, stats, Shader(name: \"road\", inputs: {carx: $x, travel: $travel, crashed: $crashed}, series: {obs_x: $obs_x, obs_z: $obs_z}, height: 520)], gap: 12)\n\
-hud = Stack(children: [Button(\"Start\", @start, \"primary\"), Text($status)], dir: \"row\", gap: 12)\n\
+hud = Stack(children: [Button(\"Start\", @start, \"primary\", disabled: $running), Text($status)], dir: \"row\", gap: 12)\n\
 stats = Grid(cols: 2, children: [Stat(label: \"Score\", value: $score), Stat(label: \"Best\", value: $best)], gap: 12)\n\
 @compute obs_x = $obs.map(o => o.x)\n\
 @compute obs_z = $obs.map(o => o.z)\n\

@@ -278,10 +278,12 @@ fn emit_setup_panel(
     ));
     let ix = p.x + SETUP_PAD;
     let iw = p.width - SETUP_PAD * 2.0;
-    let title = if setup.fields.is_empty() {
+    let title = if !setup.fields.is_empty() {
+        "This workspace needs data"
+    } else if setup.errors.len() == 1 {
         "A data source failed"
     } else {
-        "This workspace needs data"
+        "Data sources failed"
     };
     emit_text(out, atlas, title, ix, p.y + SETUP_PAD, 15.0, iw, FontFamily::SansSemiBold, COL_TEXT_PRIMARY);
     emit_text(
@@ -339,20 +341,40 @@ fn emit_setup_panel(
     }
 
     let errors_top = p.y + SETUP_PAD + crate::layout::SETUP_HEADER_H + setup.fields.len() as f32 * SETUP_FIELD_BLOCK_H;
-    for (i, ((name, message), r)) in setup.errors.iter().zip(&g.retry).enumerate() {
+    let text_w = iw - crate::layout::SETUP_ERROR_BUTTON_W - 12.0;
+    for (i, (e, r)) in setup.errors.iter().zip(&g.retry).enumerate() {
         let y = errors_top + i as f32 * crate::layout::SETUP_ERROR_H;
-        let text = format!("{name}: {message}");
-        emit_text(out, atlas, &text, ix, y + 7.0, 12.0, iw - 84.0, FontFamily::SansRegular, COL_CRIMSON);
-        emit_small_button(out, atlas, *r, "Retry", false);
+        let text = format!("{}: {}", e.name, e.message);
+        let line = crate::field::fit_text(atlas, &text, 12.0, text_w, FontFamily::SansSemiBold);
+        emit_text(out, atlas, &line, ix, y + 6.0, 12.0, text_w, FontFamily::SansSemiBold, COL_CRIMSON);
+        let note = if e.note.is_empty() { e.explanation() } else { e.note.as_str() };
+        let note = crate::field::fit_text(atlas, note, 11.0, text_w, FontFamily::SansRegular);
+        let ink = if e.busy { COL_ACCENT_CYAN } else { COL_TEXT_MUTED };
+        emit_text(out, atlas, &note, ix, y + 24.0, 11.0, text_w, FontFamily::SansRegular, ink);
+        // A fix needs the AI: it waits while a stream runs.
+        let blocked = e.kind == sliver_host_core::SetupErrorKind::Definition && chrome.stream_active && !e.busy;
+        let mut look = crate::interact::look(chrome, *r, blocked || e.busy);
+        look.busy = e.busy;
+        look.disabled = blocked;
+        emit_small_button(out, atlas, *r, e.button_label(), e.kind == sliver_host_core::SetupErrorKind::Definition, look, chrome.ui_time);
     }
 
+    let later = if setup.fields.is_empty() { "Hide" } else { "Later" };
+    emit_small_button(out, atlas, g.later, later, false, crate::interact::look(chrome, g.later, false), chrome.ui_time);
     if !setup.fields.is_empty() {
-        emit_small_button(out, atlas, g.later, "Later", false);
-        emit_small_button(out, atlas, g.connect, "Connect", true);
+        emit_small_button(out, atlas, g.connect, "Connect", true, crate::interact::look(chrome, g.connect, false), chrome.ui_time);
     }
 }
 
-fn emit_small_button(out: &mut Vec<GpuInstance>, atlas: &mut GlyphAtlas, b: LayoutBox, label: &str, primary: bool) {
+fn emit_small_button(
+    out: &mut Vec<GpuInstance>,
+    atlas: &mut GlyphAtlas,
+    b: LayoutBox,
+    label: &str,
+    primary: bool,
+    look: crate::interact::ControlLook,
+    time: f32,
+) {
     let (top, bottom, border) = if primary {
         (COL_ACCENT_BLUE, [0.18, 0.40, 0.85, 1.0], COL_ACCENT_CYAN)
     } else {
@@ -372,6 +394,7 @@ fn emit_small_button(out: &mut Vec<GpuInstance>, atlas: &mut GlyphAtlas, b: Layo
         FontFamily::SansSemiBold,
         COL_TEXT_PRIMARY,
     );
+    crate::interact::emit_look(out, b, 8.0, look, time);
 }
 
 /// Host AI command bar: the user types an intent; Enter streams it to the model.
@@ -481,6 +504,7 @@ fn emit_host_command_bar(
         for (b, i) in &s.chips {
             let fill = [0.10, 0.17, 0.30, 1.0];
             out.push(GpuInstance::sdf_rect(b.x, b.y, b.width, b.height, b.height * 0.5, fill, fill, 1.0, COL_ACCENT_BLUE));
+            crate::interact::emit_look(out, *b, b.height * 0.5, crate::interact::look(chrome, *b, false), chrome.ui_time);
             emit_text(
                 out,
                 atlas,
@@ -505,6 +529,37 @@ fn emit_host_command_bar(
 }
 
 fn emit_guest_node_recursive(
+    host: &HostCore,
+    layout: &DirtyLayoutEngine,
+    atlas: &mut GlyphAtlas,
+    node_id: NodeId,
+    out: &mut Vec<GpuInstance>,
+    depth: usize,
+) {
+    emit_guest_node_body(host, layout, atlas, node_id, out, depth);
+    let (Some(node), Some(b)) = (host.arena().nodes.get(node_id), layout.rect_of(node_id)) else {
+        return;
+    };
+    if b.width >= 1.0
+        && b.height >= 1.0
+        && matches!(
+            node.kind,
+            WidgetKind::Button
+                | WidgetKind::Input
+                | WidgetKind::CommandBar
+                | WidgetKind::Slider
+                | WidgetKind::Toggle
+                | WidgetKind::Checkbox
+                | WidgetKind::Select
+        )
+    {
+        let disabled = crate::interact::widget_disabled(node, &host.state);
+        let look = crate::interact::look(&host.chrome, b, disabled);
+        crate::interact::emit_look(out, b, 8.0, look, host.chrome.ui_time);
+    }
+}
+
+fn emit_guest_node_body(
     host: &HostCore,
     layout: &DirtyLayoutEngine,
     atlas: &mut GlyphAtlas,
@@ -633,6 +688,11 @@ fn emit_guest_node_recursive(
                 let tab_w = (b.width - 8.0) / count;
                 for (i, lbl) in labels.iter().enumerate() {
                     let tx = b.x + 4.0 + (i as f32) * tab_w;
+                    let tab_box = LayoutBox { x: tx, y: b.y + 4.0, width: tab_w - 4.0, height: 26.0 };
+                    if i != active {
+                        let look = crate::interact::look(&host.chrome, tab_box, false);
+                        crate::interact::emit_look(out, tab_box, 6.0, look, host.chrome.ui_time);
+                    }
                     if i == active {
                         out.push(GpuInstance::sdf_rect(
                             tx,
@@ -1300,8 +1360,14 @@ fn emit_guest_node_recursive(
             }
             if let Some(arr) = items.as_array() {
                 let max_rows = ((b.height - 16.0) / 28.0).floor().max(1.0) as usize;
+                let selectable = node.kind == WidgetKind::List && node.named_or_arg("on_select", 1).is_some();
                 for (i, item) in arr.iter().take(max_rows).enumerate() {
                     let ry = b.y + 8.0 + (i as f32) * 28.0;
+                    if selectable {
+                        let row = LayoutBox { x: b.x + 4.0, y: ry, width: b.width - 8.0, height: 28.0 };
+                        let look = crate::interact::look(&host.chrome, row, false);
+                        crate::interact::emit_look(out, row, 6.0, look, host.chrome.ui_time);
+                    }
                     let prefix = if node.kind == WidgetKind::Tree { "|- " } else { "* " };
                     let text = list_item_text(item);
                     emit_text(
@@ -2050,6 +2116,7 @@ fn emit_history_column(
         for (b, label, primary) in [(r, format!("Restore as v{}", latest + 1), true), (l, format!("Back to v{latest}"), false)] {
             let (fill, edge) = if primary { ([0.12, 0.25, 0.48, 1.0], COL_ACCENT_BLUE) } else { (COL_INPUT_BG, COL_BORDER_BRIGHT) };
             out.push(GpuInstance::sdf_rect(b.x, b.y, b.width, b.height, 6.0, fill, fill, 1.0, edge));
+            crate::interact::emit_look(out, b, 6.0, crate::interact::look(chrome, b, false), chrome.ui_time);
             let tw = atlas.measure_width(&label, 12.0, FontFamily::SansSemiBold);
             emit_text(out, atlas, &label, b.x + ((b.width - tw) * 0.5).max(4.0), b.y + 7.0, 12.0, b.width - 8.0, FontFamily::SansSemiBold, COL_TEXT_PRIMARY);
         }
@@ -2068,6 +2135,11 @@ fn emit_history_column(
         let b = cg.card;
         let (border_w, border) = if card.current { (1.6, COL_ACCENT_CYAN) } else { (1.0, COL_BORDER_SUBTLE) };
         out.push(GpuInstance::sdf_rect(b.x, b.y, b.width, b.height, 8.0, COL_CARD_TOP, COL_CARD_BTM, border_w, border));
+        if !card.current {
+            // a click on the card shows its version
+            let over = crate::interact::look(chrome, b, false);
+            crate::interact::emit_look(out, b, 8.0, crate::interact::ControlLook { pressed: false, ..over }, chrome.ui_time);
+        }
         // Chip row: version, mode.
         let chip = format!("v{} · {}", card.version, card.mode);
         let cw = atlas.measure_width(&chip, 11.0, FontFamily::SansSemiBold);
@@ -2089,6 +2161,7 @@ fn emit_history_column(
         };
         for &(bb, label) in buttons {
             out.push(GpuInstance::sdf_rect(bb.x, bb.y, bb.width, bb.height, 5.0, COL_INPUT_BG, COL_INPUT_BG, 1.0, COL_BORDER_SUBTLE));
+            crate::interact::emit_look(out, bb, 5.0, crate::interact::look(chrome, bb, chrome.stream_active), chrome.ui_time);
             let tw = atlas.measure_width(label, 11.0, FontFamily::SansRegular);
             emit_text(out, atlas, label, bb.x + ((bb.width - tw) * 0.5).max(3.0), bb.y + 4.5, 11.0, bb.width, FontFamily::SansRegular, COL_TEXT_MUTED);
         }
@@ -2176,7 +2249,9 @@ fn emit_trusted_host_chrome(
     let bar = host_command_bar_rect(vw);
     if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH {
         emit_host_command_bar(chrome, atlas, bar, out);
-        emit_history_button(chrome, atlas, crate::layout::history_button_rect(vw), out);
+        let hb = crate::layout::history_button_rect(vw);
+        emit_history_button(chrome, atlas, hb, out);
+        crate::interact::emit_look(out, hb, 7.0, crate::interact::look(chrome, hb, false), chrome.ui_time);
     }
 
     // 2. The history column, at the right of the workspace.
@@ -2353,6 +2428,9 @@ fn emit_trusted_host_chrome(
             FontFamily::SansSemiBold,
             COL_TEXT_PRIMARY,
         );
+        for b in [deny, approve] {
+            crate::interact::emit_look(out, b, 8.0, crate::interact::look(chrome, b, false), chrome.ui_time);
+        }
     }
 
     let _ = COL_BG_SURFACE;

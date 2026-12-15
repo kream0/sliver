@@ -101,3 +101,90 @@ async fn csv_file_source_fills_state_and_computes() {
     assert!(rt.host.chrome.setup.fields.is_empty(), "nothing is missing any more");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_refused_host_gets_allow_and_asks_again() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot");
+    rt.load_openui_document(WEATHER);
+    let mut v = Map::new();
+    v.insert("lat".into(), json!("48.85"));
+    rt.set_host_values(v);
+    rt.host.source_secrets.set("api_key", "api.example.com", "k-123456".into());
+    let mut m = SourceManager::default();
+    m.tick(&mut rt, Instant::now());
+    let modal = rt.host.chrome.pending_modal.clone().expect("approval modal");
+    rt.host.broker.resolve_user_gate(modal.request_id, false, &mut rt.host.chrome);
+    m.on_gate_decision(modal.request_id, false);
+    m.tick(&mut rt, Instant::now());
+    let row = rt.host.chrome.setup.errors[0].clone();
+    assert_eq!(row.kind, sliver_host_core::SetupErrorKind::Refused);
+    assert_eq!(row.button_label(), "Allow…");
+
+    m.allow_again("forecast");
+    m.tick(&mut rt, Instant::now());
+    assert!(rt.host.chrome.pending_modal.is_some(), "Allow brings the approval modal back");
+}
+
+#[test]
+fn a_source_defined_wrong_is_a_problem_and_its_row_offers_a_fix() {
+    const BAD: &str = r#"@meta { title: "Machine" }
+@source temp = { system: "thermal", every: 5 }
+@source procs = { system: "processes", every: 3 }
+@action reload() = mcp://system/processes({})
+root = Stack(children: [Text($temp_status), Button("Read now", @reload)])
+"#;
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot");
+    rt.load_openui_document(BAD);
+    let problems = rt.workspace_problems();
+    assert!(problems.iter().any(|p| p.starts_with("`@source temp` cannot be read") && p.contains("\"processes\"")), "{problems:?}");
+    assert!(!problems.iter().any(|p| p.contains("`@source procs`")), "processes is a reading: {problems:?}");
+    assert!(problems.iter().any(|p| p.contains("`mcp://system/processes`")), "{problems:?}");
+
+    let mut m = SourceManager::default();
+    let (starts, _) = m.tick(&mut rt, Instant::now());
+    assert_eq!(starts.len(), 1, "procs is read");
+    let row = &rt.host.chrome.setup.errors[0];
+    assert_eq!((row.name.as_str(), row.kind), ("temp", sliver_host_core::SetupErrorKind::Definition));
+    assert_eq!(row.button_label(), "Fix with AI");
+
+    m.start_fix("temp");
+    m.tick(&mut rt, Instant::now());
+    assert!(rt.host.chrome.setup.errors[0].busy, "the row says the fix runs");
+    m.end_fixes();
+    m.tick(&mut rt, Instant::now());
+    assert!(!rt.host.chrome.setup.errors[0].busy);
+}
+
+#[tokio::test]
+async fn retry_keeps_its_row_busy_then_says_it_failed_again() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot");
+    rt.load_openui_document(BANK);
+    let mut m = SourceManager::default();
+    let missing = std::env::temp_dir().join("sliver-no-such-file-for-retry.csv");
+    m.set_file("tx", missing);
+
+    let read_once = |m: &mut SourceManager, rt: &mut SliverRuntime| {
+        let (starts, _) = m.tick(rt, Instant::now());
+        assert_eq!(starts.len(), 1);
+        starts.into_iter().next().unwrap()
+    };
+    let (name, fp, read) = read_once(&mut m, &mut rt);
+    let result = read_source(read).await;
+    assert!(result.is_err());
+    m.on_result(&mut rt, &name, &fp, result);
+    m.tick(&mut rt, Instant::now());
+    let row = rt.host.chrome.setup.errors[0].clone();
+    assert_eq!((row.kind, row.busy, row.button_label()), (sliver_host_core::SetupErrorKind::Read, false, "Retry"));
+
+    m.retry(&rt, "tx");
+    let (name, fp, read) = read_once(&mut m, &mut rt);
+    let row = rt.host.chrome.setup.errors[0].clone();
+    assert!(row.busy && row.note == "Reading again…", "{row:?}");
+    assert!(row.message.contains("cannot read"), "the last error stays on the row while it reads: {row:?}");
+    assert_eq!(row.button_label(), "Reading…");
+
+    m.on_result(&mut rt, &name, &fp, read_source(read).await);
+    m.tick(&mut rt, Instant::now());
+    let row = rt.host.chrome.setup.errors[0].clone();
+    assert!(!row.busy && row.note.starts_with("Failed again at "), "{row:?}");
+}

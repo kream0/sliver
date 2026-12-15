@@ -177,6 +177,15 @@ pub struct TrustedHostChromeState {
     /// the model's question from `@meta ask`
     #[serde(skip)]
     pub ask: String,
+    /// Pointer in logical pixels; `None` outside the window. Controls under it look hovered.
+    #[serde(skip)]
+    pub pointer: Option<(f32, f32)>,
+    /// Where the left button went down, while it stays down: the control there looks pressed.
+    #[serde(skip)]
+    pub pointer_down: Option<(f32, f32)>,
+    /// Seconds since the window opened, for the busy marks.
+    #[serde(skip)]
+    pub ui_time: f32,
     /// Panel where the host asks for the data the workspace needs. Never serialised: it can hold
     /// a secret being typed.
     #[serde(skip)]
@@ -253,13 +262,61 @@ impl std::fmt::Debug for SetupField {
     }
 }
 
+/// Why a source shows in the panel as failed; each kind has its own button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupErrorKind {
+    /// The read failed (network, HTTP, file): Retry reads again.
+    Read,
+    /// The user refused the host: Allow asks again.
+    Refused,
+    /// The workspace defines the source wrong: only the AI can fix it.
+    Definition,
+}
+
+/// A failed source in the setup panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetupError {
+    pub name: String,
+    pub message: String,
+    pub kind: SetupErrorKind,
+    /// The button's action runs (read again, AI fix): the row says so and the button waits.
+    pub busy: bool,
+    /// Second line: what happened last ("Failed again at 16:58:03").
+    pub note: String,
+}
+
+impl SetupError {
+    pub fn new(name: &str, message: &str, kind: SetupErrorKind) -> Self {
+        Self { name: name.to_string(), message: message.to_string(), kind, busy: false, note: String::new() }
+    }
+
+    pub fn button_label(&self) -> &'static str {
+        match (self.kind, self.busy) {
+            (SetupErrorKind::Read, false) => "Retry",
+            (SetupErrorKind::Read, true) => "Reading…",
+            (SetupErrorKind::Refused, _) => "Allow…",
+            (SetupErrorKind::Definition, false) => "Fix with AI",
+            (SetupErrorKind::Definition, true) => "Fixing…",
+        }
+    }
+
+    /// The second line when no note says more.
+    pub fn explanation(&self) -> &'static str {
+        match self.kind {
+            SetupErrorKind::Read => "The read failed.",
+            SetupErrorKind::Refused => "You refused this host for this window.",
+            SetupErrorKind::Definition => "The workspace defines this source wrong: a retry cannot help.",
+        }
+    }
+}
+
 /// Host-drawn panel listing the values, secrets and files the workspace's sources need, and the
 /// sources that failed.
 #[derive(Debug, Clone, Default)]
 pub struct SetupPanel {
     pub fields: Vec<SetupField>,
-    /// Failed sources: (source name, message). Each has a Retry button.
-    pub errors: Vec<(String, String)>,
+    /// Failed sources, each with the button its kind needs.
+    pub errors: Vec<SetupError>,
     pub focused: Option<usize>,
     /// The user chose "Later": the panel stays closed until the list of needs changes.
     pub hidden: bool,
@@ -299,6 +356,9 @@ impl Default for TrustedHostChromeState {
             stream_thought: String::new(),
             suggestions: Vec::new(),
             ask: String::new(),
+            pointer: None,
+            pointer_down: None,
+            ui_time: 0.0,
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),
             target_label: String::new(),

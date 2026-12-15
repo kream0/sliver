@@ -496,6 +496,24 @@ on near hits",
 only in `headers` (`Authorization: \"Bearer {{secret:x}}\"`); the URL names the signed-in user the way the API \
 documents it, without the secret."
                 ));
+                continue;
+            }
+            // Without the state: only defects of the definition itself, never a value the user typed.
+            let plan = sliver_ai_bridge::sources::plan_source(def, &serde_json::Map::new(), &self.host.source_secrets, None);
+            if let sliver_ai_bridge::sources::SourcePlan::Invalid(reason) = plan {
+                out.push(format!("`@source {name}` cannot be read: {reason}."));
+            }
+        }
+        for action in arena.actions.values() {
+            if let sliver_ui_dsl::ActionTarget::McpTool { server, tool, .. } = &action.target {
+                if !self.ai.mcp.offers_tool(server, tool) {
+                    out.push(format!(
+                        "`@action {}` calls `mcp://{server}/{tool}`, which does not exist here. To read this computer, \
+use a `@source` with `system:` (\"stats\", \"processes\", \"disk\" or \"gpu\"): it reads again by itself with \
+`every:`, so no button is needed to refresh it. Remove this action and the buttons that call it.",
+                        action.name
+                    ));
+                }
             }
         }
         fn walk(p: &PropValue, roots: &mut std::collections::BTreeSet<String>) {

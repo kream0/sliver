@@ -57,8 +57,9 @@ pub struct SetupPanelGeometry {
     pub panel: LayoutBox,
     /// Text box of each field.
     pub fields: Vec<LayoutBox>,
-    /// Retry button of each failed source.
+    /// Button of each failed source (Retry, Allow, Fix with AI).
     pub retry: Vec<LayoutBox>,
+    /// "Later" with fields to fill, "Hide" when the panel only lists failed sources.
     pub later: LayoutBox,
     pub connect: LayoutBox,
 }
@@ -66,7 +67,8 @@ pub struct SetupPanelGeometry {
 pub const SETUP_PAD: f32 = 18.0;
 pub const SETUP_HEADER_H: f32 = 52.0;
 pub const SETUP_FIELD_BLOCK_H: f32 = 94.0;
-pub const SETUP_ERROR_H: f32 = 30.0;
+pub const SETUP_ERROR_H: f32 = 46.0;
+pub const SETUP_ERROR_BUTTON_W: f32 = 100.0;
 
 /// The panel sits at the top right of the workspace, under the host bar.
 pub fn setup_panel_geometry(
@@ -78,7 +80,7 @@ pub fn setup_panel_geometry(
     let width = 460.0f32.min(viewport_w - 32.0).max(200.0);
     let x = viewport_w - width - 16.0;
     let y = TRUSTED_CHROME_HEIGHT + 12.0;
-    let buttons_h = if n_fields > 0 { 36.0 + 14.0 } else { 0.0 };
+    let buttons_h = if n_fields + n_errors > 0 { 36.0 + 14.0 } else { 0.0 };
     let height = (SETUP_PAD * 2.0
         + SETUP_HEADER_H
         + n_fields as f32 * SETUP_FIELD_BLOCK_H
@@ -103,10 +105,10 @@ pub fn setup_panel_geometry(
     let retry = (0..n_errors)
         .map(|_| {
             let b = LayoutBox {
-                x: inner_x + inner_w - 72.0,
-                y: cy + 3.0,
-                width: 72.0,
-                height: 24.0,
+                x: inner_x + inner_w - SETUP_ERROR_BUTTON_W,
+                y: cy + 6.0,
+                width: SETUP_ERROR_BUTTON_W,
+                height: 28.0,
             };
             cy += SETUP_ERROR_H;
             b
@@ -118,7 +120,7 @@ pub fn setup_panel_geometry(
         fields,
         retry,
         later: LayoutBox {
-            x: inner_x + inner_w - 236.0,
+            x: inner_x + inner_w - if n_fields > 0 { 236.0 } else { 100.0 },
             y: by,
             width: 100.0,
             height: 36.0,

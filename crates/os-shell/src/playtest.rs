@@ -27,6 +27,16 @@ pub struct PlayReport {
 struct Button {
     label: String,
     action: String,
+    node: sliver_ui_dsl::NodeId,
+}
+
+/// `disabled:` holds now: the window ignores a click on it, so the play does too.
+fn disabled_now(rt: &SliverRuntime, b: &Button) -> bool {
+    rt.host
+        .arena()
+        .nodes
+        .get(b.node)
+        .is_some_and(|n| sliver_renderer::interact::widget_disabled(n, &rt.host.state))
 }
 
 pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
@@ -64,6 +74,10 @@ pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
     report.facts.push(format!("Idle for 1 s: {}.", describe(&changed(&snap, &snapshot(&rt)))));
 
     for b in buttons.iter().take(8) {
+        if disabled_now(&rt, b) {
+            report.facts.push(format!("Button \"{}\" (`@{}`) is disabled now: not clicked.", b.label, b.action));
+            continue;
+        }
         let snap = snapshot(&rt);
         match rt.run_transient_action(&b.action, &json!({})) {
             Ok(true) => {}
@@ -89,7 +103,7 @@ pub fn playtest(source: &str) -> Result<(PlayReport, SliverRuntime)> {
     }
 
     if !keys.is_empty() {
-        if let Some(start) = buttons.iter().find(|b| is_start(&b.label)) {
+        if let Some(start) = buttons.iter().find(|b| is_start(&b.label) && !disabled_now(&rt, b)) {
             let _ = rt.run_transient_action(&start.action, &json!({}));
         }
         let mut any = false;
@@ -178,7 +192,7 @@ fn buttons_in_order(rt: &SliverRuntime) -> Vec<Button> {
                 _ => None,
             });
             if let Some(action) = action {
-                out.push(Button { label, action });
+                out.push(Button { label, action, node: id });
             }
         }
         stack.extend(node.children.iter().rev().copied());

@@ -168,6 +168,158 @@ fn memory() -> Result<(u64, u64), String> {
     Err("system stats are read on macOS and Linux only".to_string())
 }
 
+/// The busiest processes: the 50 largest in memory and the 50 busiest in CPU, sorted by memory.
+pub async fn read_processes() -> Result<Value, String> {
+    let out = tokio::process::Command::new("ps")
+        .args(["axo", "pid=,rss=,%cpu=,%mem=,comm="])
+        .output()
+        .await
+        .map_err(|e| format!("ps: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ps exited with {}", out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows: Vec<(u64, u64, f64, f64, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?.parse().ok()?;
+            let rss_kb = parts.next()?.parse().ok()?;
+            let cpu = parts.next()?.replace(',', ".").parse().ok()?;
+            let mem = parts.next()?.replace(',', ".").parse().ok()?;
+            let comm = parts.collect::<Vec<_>>().join(" ");
+            let name = comm.rsplit('/').next().unwrap_or(&comm).to_string();
+            Some((pid, rss_kb, cpu, mem, name))
+        })
+        .collect();
+    let mut keep = std::collections::BTreeSet::new();
+    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    keep.extend(rows.iter().take(50).map(|r| r.0));
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    keep.extend(rows.iter().take(50).map(|r| r.0));
+    Ok(Value::Array(
+        rows.into_iter()
+            .filter(|r| keep.contains(&r.0))
+            .map(|(pid, rss_kb, cpu, mem, name)| {
+                json!({
+                    "pid": pid,
+                    "name": name,
+                    "cpu": round1(cpu),
+                    "mem_mb": round1(rss_kb as f64 / 1024.0),
+                    "mem_gb": (rss_kb as f64 / 1_048_576.0 * 100.0).round() / 100.0,
+                    "mem_percent": round1(mem),
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// Space of the start volume and of the other local volumes.
+pub async fn read_disks() -> Result<Value, String> {
+    let volumes = local_volumes()?;
+    let gb = |b: u64| round1(b as f64 / 1_000_000_000.0);
+    Ok(Value::Array(
+        volumes
+            .into_iter()
+            .map(|(mount, total, free)| {
+                let used = total.saturating_sub(free);
+                let name = if mount == "/" {
+                    "Macintosh HD".to_string()
+                } else {
+                    mount.rsplit('/').next().unwrap_or(&mount).to_string()
+                };
+                json!({
+                    "mount": mount,
+                    "name": name,
+                    "total_gb": gb(total),
+                    "used_gb": gb(used),
+                    "free_gb": gb(free),
+                    "percent": if total == 0 { 0.0 } else { round1(used as f64 * 100.0 / total as f64) },
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// (mount point, total bytes, bytes free for the user) of each local volume the user sees.
+#[cfg(target_os = "macos")]
+fn local_volumes() -> Result<Vec<(String, u64, u64)>, String> {
+    let mut list: *mut libc::statfs = std::ptr::null_mut();
+    // SAFETY: getmntinfo points `list` at `n` statfs records it owns; they are read before any other call.
+    let n = unsafe { libc::getmntinfo(&mut list, libc::MNT_NOWAIT) };
+    if n <= 0 || list.is_null() {
+        return Err("cannot list the volumes".to_string());
+    }
+    // SAFETY: see above.
+    let records = unsafe { std::slice::from_raw_parts(list, n as usize) };
+    let text = |chars: &[libc::c_char]| {
+        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok(records
+        .iter()
+        .filter(|r| r.f_flags & libc::MNT_LOCAL as u32 != 0)
+        .map(|r| (text(&r.f_mntonname), text(&r.f_fstypename), r))
+        .filter(|(mount, fs, _)| (mount == "/" || mount.starts_with("/Volumes/")) && !matches!(fs.as_str(), "devfs" | "autofs"))
+        .map(|(mount, _, r)| {
+            let bsize = u64::from(r.f_bsize);
+            (mount, r.f_blocks * bsize, r.f_bavail * bsize)
+        })
+        .collect())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn local_volumes() -> Result<Vec<(String, u64, u64)>, String> {
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a valid C string and `s` is a writable statvfs.
+    if unsafe { libc::statvfs(c"/".as_ptr(), &mut s) } != 0 {
+        return Err("cannot read the space of /".to_string());
+    }
+    let frsize = s.f_frsize as u64;
+    Ok(vec![("/".to_string(), s.f_blocks as u64 * frsize, s.f_bavail as u64 * frsize)])
+}
+
+#[cfg(not(unix))]
+fn local_volumes() -> Result<Vec<(String, u64, u64)>, String> {
+    Err("disk readings are available on macOS and Linux only".to_string())
+}
+
+/// The GPU's load and memory, from the IOAccelerator statistics (no privilege needed).
+pub async fn read_gpu() -> Result<Value, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("GPU readings are available on macOS only".to_string());
+    }
+    let out = tokio::process::Command::new("ioreg")
+        .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+        .output()
+        .await
+        .map_err(|e| format!("ioreg: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let number = |key: &str| -> Option<f64> {
+        let at = text.find(&format!("\"{key}\"="))? + key.len() + 3;
+        let digits: String = text[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    };
+    let util = number("Device Utilization %").ok_or("this GPU does not report its load")?;
+    let model = text
+        .find("\"model\" = \"")
+        .map(|i| text[i + 11..].chars().take_while(|&c| c != '"').collect::<String>())
+        .unwrap_or_default();
+    let cores = text
+        .find("\"gpu-core-count\" = ")
+        .and_then(|i| text[i + 19..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().ok());
+    let gb = |b: f64| (b / 1_073_741_824.0 * 100.0).round() / 100.0;
+    Ok(json!({
+        "model": model,
+        "cores": cores,
+        "util": util,
+        "renderer": number("Renderer Utilization %").unwrap_or(0.0),
+        "tiler": number("Tiler Utilization %").unwrap_or(0.0),
+        "mem_used_gb": gb(number("In use system memory").unwrap_or(0.0)),
+        "mem_alloc_gb": gb(number("Alloc system memory").unwrap_or(0.0)),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -178,5 +330,22 @@ mod tests {
         assert!(v["core_count"].as_u64().unwrap() >= 1);
         let (used, total) = (v["mem_used_gb"].as_f64().unwrap(), v["mem_total_gb"].as_f64().unwrap());
         assert!(total > 0.5 && used > 0.0 && used <= total, "{v}");
+    }
+
+    #[tokio::test]
+    async fn reads_processes_disks_and_gpu_of_this_computer() {
+        let p = super::read_processes().await.unwrap();
+        let list = p.as_array().unwrap();
+        assert!(!list.is_empty() && list.len() <= 100, "{} processes", list.len());
+        assert!(list[0]["name"].as_str().is_some_and(|n| !n.is_empty() && !n.contains('/')));
+        assert!(list.windows(2).all(|w| w[0]["mem_mb"].as_f64() >= w[1]["mem_mb"].as_f64()));
+        let d = super::read_disks().await.unwrap();
+        let root = d.as_array().unwrap().iter().find(|v| v["mount"] == "/").expect("start volume");
+        assert!(root["total_gb"].as_f64().unwrap() > 1.0 && root["percent"].as_f64().unwrap() > 0.0, "{root}");
+        if cfg!(target_os = "macos") {
+            let g = super::read_gpu().await.unwrap();
+            assert!((0.0..=100.0).contains(&g["util"].as_f64().unwrap()), "{g}");
+            assert!(!g["model"].as_str().unwrap().is_empty(), "{g}");
+        }
     }
 }

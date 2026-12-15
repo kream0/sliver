@@ -2,6 +2,7 @@ pub mod a11y;
 pub mod canvas;
 pub mod field;
 pub mod gpu;
+pub mod interact;
 pub mod layout;
 mod polyfill;
 pub mod shader;
