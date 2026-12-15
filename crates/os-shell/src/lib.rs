@@ -46,6 +46,9 @@ pub struct SliverRuntime {
     pub sim_clock_ms: Option<f64>,
 }
 
+// above it a shader box runs under about 20 frames a second at its most pixels
+const SLOW_SHADER_MS_PER_MPX: f32 = 40.0;
+
 impl SliverRuntime {
     pub fn boot_in_memory() -> Result<Self> {
         Ok(Self {
@@ -427,8 +430,8 @@ impl SliverRuntime {
         for p in probes {
             let name = &p.name;
             eprintln!(
-                "SLIVER shader: probe `{name}`: flat {}, no object {}, ignores data {}, ignores mouse {}",
-                p.flat, p.no_shape, p.ignores_data, p.ignores_pointer
+                "SLIVER shader: probe `{name}`: flat {}, no object {}, ignores data {}, ignores mouse {}, {:.0} ms a frame per Mpx",
+                p.flat, p.no_shape, p.ignores_data, p.ignores_pointer, p.ms_per_mpx
             );
             // one flat color or no object explains the rest: report that alone
             if p.flat {
@@ -452,6 +455,15 @@ let the data drive size, color, speed or shape (percents go from 0 to 100)"
                 out.push(format!(
                     "`@shader {name}` reads the mouse, but a drag or the wheel does not change its pixels: build the \
 camera or the view from `iDrag` and `iZoom`"
+                ));
+            }
+            if p.ms_per_mpx > SLOW_SHADER_MS_PER_MPX {
+                out.push(format!(
+                    "`@shader {name}` is slow: about {:.0} ms a frame for a million pixels (keep it under 25), so it stutters \
+or runs blurred. Keep the look, make it cheaper: test a cheap bounding sphere or box before each detailed object, \
+loop only over the objects near the ray, at most 100 march steps, at most 24 soft shadow steps, AO and shadows only \
+on near hits",
+                    p.ms_per_mpx
                 ));
             }
         }

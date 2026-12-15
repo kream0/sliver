@@ -432,13 +432,15 @@ pub fn emit_shader_widget(
     Some(draw)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShaderProbe {
     pub name: String,
     pub flat: bool,
     pub no_shape: bool,
     pub ignores_data: bool,
     pub ignores_pointer: bool,
+    /// GPU time of one frame of this shader for a million pixels
+    pub ms_per_mpx: f32,
 }
 
 pub fn with_other_data(d: &ShaderDraw) -> ShaderDraw {

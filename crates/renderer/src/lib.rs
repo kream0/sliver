@@ -183,6 +183,20 @@ impl SliverFrameRenderer {
             let i = i - 1;
             let base = self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
             let flat = is_flat(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT);
+            // the same frame with and without this shader, best of two: the difference is its cost
+            let mut bare = self.scene.clone();
+            bare.shaders.remove(i);
+            let (mut with, mut without) = (f32::MAX, f32::MAX);
+            for _ in 0..2 {
+                let t = Instant::now();
+                self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &self.scene)?;
+                with = with.min(t.elapsed().as_secs_f32() * 1000.0);
+                let t = Instant::now();
+                self.gpu.render_offscreen_rgba(width, height, &mut self.atlas, &bare)?;
+                without = without.min(t.elapsed().as_secs_f32() * 1000.0);
+            }
+            let pixels = (d.rect.width * d.rect.height).min(self.gpu.shader_pixel_budget).max(1.0);
+            let ms_per_mpx = (with - without).max(0.0) / (pixels / 1_000_000.0);
             let mut still = |other: crate::shader::ShaderDraw| -> Result<bool> {
                 let mut scene = self.scene.clone();
                 scene.shaders[i] = other;
@@ -193,7 +207,7 @@ impl SliverFrameRenderer {
             let ignores_pointer = d.reads_pointer && still(with_other_pointer(&d))?;
             // ray-marched scene: outlines expected, a smooth background means the camera misses the objects
             let no_shape = d.ray_scene && !flat && edge_count(&base, width, height, d.rect, TRUSTED_CHROME_HEIGHT) < 12;
-            probes.push(ShaderProbe { name: d.name.clone(), flat, no_shape, ignores_data, ignores_pointer });
+            probes.push(ShaderProbe { name: d.name.clone(), flat, no_shape, ignores_data, ignores_pointer, ms_per_mpx });
         }
         self.layout.scroll_y = host.chrome.scroll_y;
         Ok(probes)

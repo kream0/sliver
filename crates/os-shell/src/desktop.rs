@@ -134,6 +134,7 @@ pub struct DesktopKioskWindowApp {
     occluded: bool,
     /// frames, worst and total time since the last log line
     shader_frame_stats: (u32, Duration, Duration, Instant),
+    shader_pace: ShaderPace,
     probe_after_first_frame: bool,
     /// Per source: the read plan last printed, and whether its last read succeeded.
     source_log: BTreeMap<String, (String, bool)>,
@@ -223,6 +224,7 @@ impl DesktopKioskWindowApp {
             last_frame_at: Instant::now(),
             occluded: false,
             shader_frame_stats: (0, Duration::ZERO, Duration::ZERO, Instant::now()),
+            shader_pace: ShaderPace::default(),
             probe_after_first_frame: true,
             source_log: BTreeMap::new(),
             timer_due: BTreeMap::new(),
@@ -312,6 +314,7 @@ impl DesktopKioskWindowApp {
                 );
                 self.shader_frame_stats = (0, Duration::ZERO, Duration::ZERO, Instant::now());
             }
+            self.adapt_shader_resolution(took);
             self.shader_slow_frames = if took > Duration::from_millis(150) { self.shader_slow_frames + 1 } else { 0 };
             if self.shader_slow_frames >= 4 {
                 self.shader_paused = true;
@@ -320,6 +323,42 @@ impl DesktopKioskWindowApp {
             }
         }
         self.shader_animating = has_shader && !self.shader_paused && !self.occluded;
+    }
+
+    /// Dynamic resolution: fewer shader pixels while frames are slow, more again when they are fast.
+    fn adapt_shader_resolution(&mut self, took: Duration) {
+        let Some(gpu) = self.renderer.as_mut().map(|r| &mut r.gpu) else {
+            return;
+        };
+        let pace = &mut self.shader_pace;
+        let ms = took.as_secs_f32() * 1000.0;
+        pace.avg = if pace.since == 0 { ms } else { pace.avg * 0.8 + ms * 0.2 };
+        pace.since += 1;
+        if pace.since < 12 && ms < 120.0 {
+            return;
+        }
+        let budget = gpu.shader_pixel_budget;
+        let next = match pace.undo {
+            // the last step down gained nothing: the shader is not what limits the frame
+            Some((before, avg)) if pace.avg > avg * 0.85 => {
+                pace.floor = Some(Instant::now());
+                before
+            }
+            _ if pace.floor.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) && (ms > 120.0 || pace.avg > 45.0) => {
+                (budget * 0.7).max(250_000.0)
+            }
+            _ if pace.since >= 30 && pace.avg < 20.0 => (budget * 1.2).min(sliver_renderer::gpu::SHADER_PIXEL_BUDGET * 2.0),
+            _ => budget,
+        };
+        pace.undo = None;
+        if (next - budget).abs() > 1.0 {
+            if next < budget {
+                pace.undo = Some((budget, pace.avg));
+            }
+            println!("SLIVER shader: resolution {:.2} Mpx at most ({:.0} ms a frame)", next / 1_000_000.0, pace.avg);
+            gpu.shader_pixel_budget = next;
+            pace.since = 0;
+        }
     }
 
     fn scale_factor(&self) -> f64 {
@@ -2374,6 +2413,19 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
             _ => {}
         }
     }
+}
+
+/// Frame time seen by the dynamic shader resolution.
+#[derive(Default)]
+struct ShaderPace {
+    /// smoothed frame time, in ms
+    avg: f32,
+    /// frames since the last change of resolution
+    since: u32,
+    /// budget and frame time before the last step down
+    undo: Option<(f32, f32)>,
+    /// a step down gained nothing: no more steps down for a while
+    floor: Option<Instant>,
 }
 
 #[cfg(test)]

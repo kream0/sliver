@@ -16,7 +16,7 @@ fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> 
 ";
 
 // a raymarched scene costs per pixel: a big Retina box renders at most this many, then scales up
-const SHADER_PIXEL_BUDGET: f32 = 1_300_000.0;
+pub const SHADER_PIXEL_BUDGET: f32 = 1_300_000.0;
 
 const BLIT_WGSL: &str = "struct BlitOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex
@@ -53,9 +53,9 @@ struct ShaderTarget {
 }
 
 /// Size of the texture a shader box renders into, in pixels.
-fn shader_render_size(rect: crate::layout::LayoutBox, scale: f32) -> (u32, u32) {
+fn shader_render_size(rect: crate::layout::LayoutBox, scale: f32, budget: f32) -> (u32, u32) {
     let (w, h) = ((rect.width * scale).max(1.0), (rect.height * scale).max(1.0));
-    let f = (SHADER_PIXEL_BUDGET / (w * h)).sqrt().min(1.0);
+    let f = (budget / (w * h)).sqrt().min(1.0);
     ((w * f).round().clamp(1.0, 4096.0) as u32, (h * f).round().clamp(1.0, 4096.0) as u32)
 }
 
@@ -68,6 +68,8 @@ struct ViewportUniform {
 
 /// Real cross-platform `wgpu` v31 (Vulkan 1.4 / DX12 / Metal / Linux DRM) GPU Vector & Glyph Engine.
 pub struct WgpuVectorRenderer {
+    /// Most pixels a shader box renders; the window lowers it while frames are slow.
+    pub shader_pixel_budget: f32,
     pub instance: wgpu::Instance,
     pub adapter_name: String,
     pub backend_name: String,
@@ -344,6 +346,7 @@ impl WgpuVectorRenderer {
         });
 
         Ok(Self {
+            shader_pixel_budget: SHADER_PIXEL_BUDGET,
             shader_bgl,
             shader_layout,
             shader_vs,
@@ -466,7 +469,7 @@ impl WgpuVectorRenderer {
                     self.shader_slots.push(slot);
                 }
             }
-            let size = shader_render_size(d.rect, scale);
+            let size = shader_render_size(d.rect, scale, self.shader_pixel_budget);
             if self.shader_slots[i].target.as_ref().is_none_or(|t| t.size != size) {
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("sliver-shader-target"),
