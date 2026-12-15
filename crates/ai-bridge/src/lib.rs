@@ -40,6 +40,8 @@ pub struct PreparedStream {
     pub existing_dsl: Option<String>,
     /// what the user sees, described by the host, sent after the workspace of an edit
     pub screen: Option<String>,
+    /// PNG of the workspace as the host rendered it, sent with a build round of a visual workspace
+    pub image: Option<Vec<u8>>,
     transport: SharedAiTransport,
     cache: Arc<PromptCacheManager>,
 }
@@ -70,6 +72,7 @@ impl PreparedStream {
                     &self.prompt,
                     self.existing_dsl.as_deref(),
                     self.screen.as_deref(),
+                    self.image.as_deref(),
                     tx.clone(),
                 )
                 .await;
@@ -149,6 +152,7 @@ impl AiBridge {
                 if raw || folded.trim().is_empty() { host.dsl_transcript.clone() } else { folded }
             }),
             screen: None,
+            image: None,
             transport: self.transport.clone(),
             cache: Arc::clone(&self.cache),
         }
@@ -188,10 +192,12 @@ impl AiBridge {
         prompt: &str,
         tier: TierChoice,
         screen: Option<String>,
+        image: Option<Vec<u8>>,
     ) -> Result<(RouteSelection, usize)> {
         let mut job = self.prepare_stream(host, prompt, tier);
         if job.existing_dsl.is_some() {
             job.screen = screen;
+            job.image = image;
         }
         let routes = job.routes();
         let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
@@ -258,7 +264,7 @@ mod tests {
         let mut bridge = AiBridge::new().unwrap();
 
         let (_route, patches) = bridge
-            .stream_intent_into_host(&mut host, "build quant market orderbook", TierChoice::Auto, None)
+            .stream_intent_into_host(&mut host, "build quant market orderbook", TierChoice::Auto, None, None)
             .await
             .unwrap();
         assert!(patches >= 6);

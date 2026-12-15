@@ -49,6 +49,11 @@ const SCREEN_INTRO: &str = "What the user sees now, measured by the host on the 
 9 stands for a digit, x for a letter of a value from the state. Use it to see what the workspace looks like, \
 what is cut or empty, and which tab is open.";
 
+/// Follows the text of a request that carries an image of the workspace.
+const IMAGE_INTRO: &str = "The image is the workspace as the host rendered it, at the size of the window. Judge \
+the look as a user would: depth, lighting, detail, framing, motion cues, legibility. Fix what looks flat, empty, \
+cut or wrong.";
+
 /// A failed attempt. `emitted`: text already reached the host, so another provider must not
 /// start over on top of it.
 #[derive(Debug)]
@@ -108,7 +113,7 @@ impl SharedAiTransport {
         existing_dsl: Option<&str>,
         tx: mpsc::Sender<AiStreamPacket>,
     ) -> Result<()> {
-        self.attempt(route, None, cache_mgr, user_prompt, existing_dsl, None, tx)
+        self.attempt(route, None, cache_mgr, user_prompt, existing_dsl, None, None, tx)
             .await
             .map_err(|e| e.error)
     }
@@ -123,11 +128,12 @@ impl SharedAiTransport {
         user_prompt: &str,
         existing_dsl: Option<&str>,
         screen: Option<&str>,
+        image: Option<&[u8]>,
         tx: mpsc::Sender<AiStreamPacket>,
     ) -> std::result::Result<(), AttemptError> {
         let mut emitted_bytes = 0usize;
         let result = self
-            .attempt_inner(route, api_key, cache_mgr, user_prompt, existing_dsl, screen, tx, &mut emitted_bytes)
+            .attempt_inner(route, api_key, cache_mgr, user_prompt, existing_dsl, screen, image, tx, &mut emitted_bytes)
             .await;
         match result {
             Ok(()) if emitted_bytes == 0 => Err(AttemptError {
@@ -151,6 +157,7 @@ impl SharedAiTransport {
         user_prompt: &str,
         existing_dsl: Option<&str>,
         screen: Option<&str>,
+        image: Option<&[u8]>,
         tx: mpsc::Sender<AiStreamPacket>,
         emitted_bytes: &mut usize,
     ) -> Result<()> {
@@ -191,9 +198,19 @@ impl SharedAiTransport {
             _ => user_prompt.to_string(),
         };
 
-        let chat_req = ChatRequest::default()
-            .append_message(sys_msg)
-            .append_message(ChatMessage::user(user_body));
+        let user_msg = match image.filter(|_| existing_dsl.is_some()) {
+            Some(png) => {
+                use base64::Engine as _;
+                eprintln!("SLIVER ai: edit with an image of the workspace ({} KB)", png.len() / 1024);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                ChatMessage::user(vec![
+                    genai::chat::ContentPart::from_text(format!("{user_body}\n\n{IMAGE_INTRO}")),
+                    genai::chat::ContentPart::from_binary_base64("image/png", b64, None),
+                ])
+            }
+            None => ChatMessage::user(user_body),
+        };
+        let chat_req = ChatRequest::default().append_message(sys_msg).append_message(user_msg);
 
         let mut chat_opts = ChatOptions::default().with_capture_usage(true);
         // DeepSeek models think by default: the fast tier turns it off (an edit must stream

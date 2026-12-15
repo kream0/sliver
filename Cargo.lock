@@ -3989,6 +3989,7 @@ name = "sliver-ai-bridge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "futures-util",
  "genai",
  "hex",

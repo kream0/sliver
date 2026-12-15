@@ -334,6 +334,11 @@ async fn build_rounds(rt: &mut SliverRuntime, mut lp: sliver_os_shell::build::Bu
         match lp.after(&source, &goals, &rep, done_said) {
             Step::Round(p) => {
                 eprintln!("SLIVER build: {} with the {:?} tier", lp.label(), lp.next_tier);
+                if rt.image_allowed() && !rep.problems.iter().any(|p| p.contains("does not compile")) {
+                    if let Some(g) = gpu.as_mut() {
+                        rt.next_image = rt.snapshot_png(&mut g.renderer, 1440, 900);
+                    }
+                }
                 if rt.stream_intent(&p, lp.next_tier).await.is_err() {
                     if let Some(src) = lp.best_source().map(str::to_string) {
                         rt.host.state = sliver_host_core::ReactiveStateStore::new();

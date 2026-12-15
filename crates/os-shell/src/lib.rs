@@ -44,6 +44,8 @@ pub struct SliverRuntime {
     pub ai: AiBridge,
     /// playtest clock: `Date.now()` in timers and actions returns it
     pub sim_clock_ms: Option<f64>,
+    /// PNG of the workspace for the next request (a build round of a visual workspace)
+    pub next_image: Option<Vec<u8>>,
 }
 
 // above it a shader box runs under about 20 frames a second at its most pixels
@@ -58,6 +60,7 @@ impl SliverRuntime {
             sandbox: DualTierSandbox::new()?,
             ai: AiBridge::new()?,
             sim_clock_ms: None,
+            next_image: None,
         })
     }
 
@@ -67,6 +70,7 @@ impl SliverRuntime {
             sandbox: DualTierSandbox::new()?,
             ai: AiBridge::new()?,
             sim_clock_ms: None,
+            next_image: None,
         })
     }
 
@@ -383,9 +387,10 @@ impl SliverRuntime {
         tier: sliver_ai_bridge::TierChoice,
     ) -> Result<(RouteSelection, usize)> {
         let screen = self.host.arena().root.is_some().then(|| self.screen_digest(1440, 900).text());
+        let image = self.next_image.take();
         let (route, count) = self
             .ai
-            .stream_intent_into_host(&mut self.host, prompt, tier, screen)
+            .stream_intent_into_host(&mut self.host, prompt, tier, screen, image)
             .await?;
         self.heal_state_lines();
         self.ensure_host_keys();
@@ -830,7 +835,9 @@ impl SliverRuntime {
             };
             out.push(format!(
                 "`@source {name}`: the API refuses the request with HTTP {code}. Check the URL path and its query \
-parameter names and values against the API documentation (the URL template is in the workspace above)."
+parameter names and values against the API documentation (the URL template is in the workspace above). Never \
+swap a name the request is about (an owner, a repository, a city, an account) for another one you know: when \
+that name may not exist, ask the user for it with an `@input`."
             ));
         }
         out
@@ -911,6 +918,48 @@ impl SliverRuntime {
     /// The problems once real data is loaded, for a repair round. Every quoted part is removed
     /// (`'…'`): an error message can quote a column name or a value of the user's data. What
     /// remains is the workspace's own code, its names and the kind of each error.
+    /// A picture of the workspace may go to the model: `SLIVER_IMAGES=on`, the workspace draws
+    /// with a shader or a canvas, and it holds nothing the user gave or fetched (no `@source`, no
+    /// `@input`, no typed text).
+    pub fn image_allowed(&self) -> bool {
+        use sliver_ui_dsl::WidgetKind;
+        if !std::env::var("SLIVER_IMAGES").is_ok_and(|v| v == "on") {
+            return false;
+        }
+        let arena = self.host.arena();
+        if !arena.sources.is_empty() || !arena.inputs.is_empty() {
+            return false;
+        }
+        let visual = arena.nodes.values().any(|n| matches!(n.kind, WidgetKind::Shader | WidgetKind::Canvas2D));
+        let typed = arena.nodes.values().any(|n| {
+            matches!(n.kind, WidgetKind::Input | WidgetKind::CommandBar)
+                && n.binding()
+                    .and_then(|p| self.host.state.get(p))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        });
+        visual && !typed
+    }
+
+    /// The workspace as a PNG of `w`×`h` logical pixels, without the history column, shaders at
+    /// 2 s or later. `None` when the render fails.
+    pub fn snapshot_png(&mut self, renderer: &mut sliver_renderer::SliverFrameRenderer, w: u32, h: u32) -> Option<Vec<u8>> {
+        let path = std::env::temp_dir().join(format!("sliver-snapshot-{}.png", std::process::id()));
+        let history = std::mem::replace(&mut self.host.chrome.history.visible, false);
+        let time = self.host.chrome.shader_time;
+        self.host.chrome.shader_time = time.max(2.0);
+        let rendered = renderer.render_png_snapshot(&mut self.host, w.min(1440), h.min(900), &path);
+        self.host.chrome.history.visible = history;
+        self.host.chrome.shader_time = time;
+        if let Err(e) = rendered {
+            eprintln!("SLIVER build: snapshot failed: {e:#}");
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+
     /// What the user sees on a workspace area of `w`×`h` logical pixels, values masked.
     pub fn screen_digest(&self, w: u32, h: u32) -> sliver_renderer::screen::ScreenDigest {
         let mut layout = sliver_renderer::DirtyLayoutEngine::new();

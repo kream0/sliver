@@ -1771,8 +1771,10 @@ impl DesktopKioskWindowApp {
             .runtime
             .ai
             .prepare_stream(&mut self.runtime.host, &prompt, std::mem::take(&mut self.stream_tier));
+        let image = self.runtime.next_image.take();
         if job.existing_dsl.is_some() {
             job.screen = screen;
+            job.image = image;
         }
         self.stream_route = format!("{} :: {}", job.route.provider.name(), job.route.model_id);
         self.stream_started = Some(Instant::now());
@@ -1961,6 +1963,13 @@ impl DesktopKioskWindowApp {
         let goals = self.runtime.host.arena().meta.goals.clone();
         match lp.after(&source, &goals, &report, done_said) {
             crate::build::Step::Round(prompt) => {
+                // a shader that does not compile draws nothing worth a picture
+                if self.runtime.image_allowed() && !report.problems.iter().any(|p| p.contains("does not compile")) {
+                    let (w, h) = self.logical_viewport();
+                    if let Some(r) = self.renderer.as_mut() {
+                        self.runtime.next_image = self.runtime.snapshot_png(r, w.max(1.0) as u32, h.max(1.0) as u32);
+                    }
+                }
                 self.repairing = Some(report.score());
                 self.stream_tier = lp.next_tier;
                 self.build = Some(lp);
