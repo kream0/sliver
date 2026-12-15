@@ -162,6 +162,12 @@ pub struct TrustedHostChromeState {
     /// AST patches committed by the stream in progress, shown while `stream_active`.
     #[serde(default)]
     pub stream_lines: usize,
+    /// seconds since the stream in progress started
+    #[serde(skip)]
+    pub stream_secs: f32,
+    /// "Round 2 of 4" while a build round streams
+    #[serde(skip)]
+    pub stream_round: String,
     /// Panel where the host asks for the data the workspace needs. Never serialised: it can hold
     /// a secret being typed.
     #[serde(skip)]
@@ -279,6 +285,8 @@ impl Default for TrustedHostChromeState {
             shader_time: 0.0,
             shader_pointer: Default::default(),
             stream_lines: 0,
+            stream_secs: 0.0,
+            stream_round: String::new(),
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),
             target_label: String::new(),

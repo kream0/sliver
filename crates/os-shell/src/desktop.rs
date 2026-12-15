@@ -1503,6 +1503,12 @@ impl DesktopKioskWindowApp {
             .prepare_stream(&mut self.runtime.host, &prompt, std::mem::take(&mut self.stream_deep));
         self.stream_route = format!("{} :: {}", job.route.provider.name(), job.route.model_id);
         self.stream_started = Some(Instant::now());
+        self.runtime.host.chrome.stream_secs = 0.0;
+        self.runtime.host.chrome.stream_round = match (&self.repairing, &self.build) {
+            (Some(_), Some(b)) => format!("Round {} of {}", b.round, b.cap),
+            (Some(_), None) => "Repair".to_string(),
+            _ => String::new(),
+        };
         match self.repairing {
             Some(n) => println!("SLIVER desktop: repair round for {n} problem(s) with {}", self.stream_route),
             None => println!("SLIVER desktop: streaming \"{prompt}\" with {}", self.stream_route),
@@ -2109,7 +2115,16 @@ impl ApplicationHandler<DesktopEvent> for DesktopKioskWindowApp {
             }
             due.max(Instant::now() + Duration::from_millis(4))
         });
-        let next = [timers, sources, repairs, shader].into_iter().flatten().min();
+        let progress = self.runtime.host.chrome.stream_active.then(|| {
+            let secs = self.stream_started.map_or(0.0, |t| t.elapsed().as_secs_f32());
+            let chrome = &mut self.runtime.host.chrome;
+            if (secs - chrome.stream_secs).abs() >= 0.2 {
+                chrome.stream_secs = secs;
+                self.request_redraw();
+            }
+            Instant::now() + Duration::from_millis(250)
+        });
+        let next = [timers, sources, repairs, shader, progress].into_iter().flatten().min();
         match next {
             Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

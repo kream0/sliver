@@ -53,6 +53,22 @@ pub fn is_helper_source(expr: &str) -> bool {
 
 /// `if (c) { ... }, $running = true`: a comma after a block is not JavaScript. Before an
 /// assignment to a state key (`$name =`), it becomes `;`.
+/// `{ const a = 1; ...; return a }` as a `@compute`: JavaScript reads it as an object literal, so
+/// it runs as a function body instead
+pub fn heal_block_body(expr: &str) -> String {
+    let t = expr.trim();
+    let Some(inner) = t.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
+        return expr.to_string();
+    };
+    let head = inner.trim_start();
+    const STATEMENTS: [&str; 10] = ["const ", "let ", "var ", "for ", "for(", "if ", "if(", "while", "return", "function "];
+    if STATEMENTS.iter().any(|k| head.starts_with(k)) {
+        format!("(() => {{{inner}}})()")
+    } else {
+        expr.to_string()
+    }
+}
+
 pub fn heal_block_commas(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -420,6 +436,7 @@ impl DualTierSandbox {
             } else {
                 expr
             };
+            let expr = heal_block_body(&expr);
             if is_helper_source(&expr) {
                 // A helper function is not a value: consumers get its source (see `with_helpers`).
                 host.compute_errors.remove(&target);
@@ -461,6 +478,15 @@ impl DualTierSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_compute_runs_as_a_function_body() {
+        let sandbox = DualTierSandbox::new().unwrap();
+        let healed = heal_block_body("{\nconst a = 2;\nconst b = [a, a * 3];\nreturn b }");
+        let out = sandbox.tier1_js.eval_compute(&healed, &serde_json::Map::new()).unwrap();
+        assert_eq!(out.value, serde_json::json!([2, 6]));
+        assert_eq!(heal_block_body("{ a: 1, b: 2 }"), "{ a: 1, b: 2 }");
+    }
 
     #[test]
     fn locale_formatting_works_without_intl() {

@@ -155,9 +155,13 @@ pub fn compile_frame_scene(
             0,
         );
         emit_scrollbar(host, layout, viewport_w as f32, viewport_h as f32, &mut scene.guest_instances);
-    } else if !host.chrome.stream_active {
-        // Empty workspace: one line that says what to do, in place of a demo.
-        let hint = "Describe the interface you need in the bar above, then press Enter.";
+    } else {
+        // Empty workspace: what to do, or what the model is doing.
+        let hint = if host.chrome.stream_active {
+            "The model is writing the first version: it appears here line by line."
+        } else {
+            "Describe the interface you need in the bar above, then press Enter."
+        };
         let w = atlas.measure_width(hint, 15.0, FontFamily::SansRegular);
         let guest_w = viewport_w as f32 - crate::layout::history_width(&host.chrome.history, viewport_w as f32);
         let x = ((guest_w - w) * 0.5).max(16.0);
@@ -417,11 +421,23 @@ fn emit_host_command_bar(
     let (text_x, text_w) = crate::field::command_bar_text_box(chrome, atlas, bar);
 
     if chrome.stream_active {
-        let msg = format!(
-            "Generating with {}  ·  {} lines",
-            chrome.active_provider, chrome.stream_lines
-        );
+        let round = if chrome.stream_round.is_empty() { String::new() } else { format!("{}  ·  ", chrome.stream_round) };
+        let secs = chrome.stream_secs.max(0.0);
+        let msg = if chrome.stream_lines == 0 {
+            let dots = ["", ".", "..", "..."][(secs * 2.0) as usize % 4];
+            let esc = if chrome.stream_round.starts_with("Round") { "  ·  Esc: no more rounds" } else { "" };
+            format!("{round}Thinking with {}{dots}  ·  {secs:.0} s{esc}", chrome.active_provider)
+        } else {
+            format!("{round}Generating with {}  ·  {} lines  ·  {secs:.0} s", chrome.active_provider, chrome.stream_lines)
+        };
         emit_text(out, atlas, &msg, text_x, text_y, size, text_w, family, COL_ACCENT_CYAN);
+        let seg = (bar.width * 0.18).max(40.0);
+        let x = bar.x + ((secs * 0.45).fract() * (bar.width + seg)) - seg;
+        let x0 = x.max(bar.x + 4.0);
+        let x1 = (x + seg).min(bar.x + bar.width - 4.0);
+        if x1 > x0 {
+            out.push(GpuInstance::sdf_rect(x0, bar.y + bar.height - 3.0, x1 - x0, 2.0, 1.0, COL_ACCENT_CYAN, COL_ACCENT_CYAN, 0.0, COL_ACCENT_CYAN));
+        }
         return;
     }
 

@@ -62,13 +62,23 @@ pub fn tee_output() -> Option<PathBuf> {
             let mut terminal = terminal;
             let mut written = 0u64;
             let mut buf = [0u8; 8192];
+            let mut line_start = true;
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let _ = terminal.write_all(&buf[..n]);
                 if written < MAX_WRITTEN {
-                    let _ = file.write_all(&buf[..n]);
+                    // each line of the file starts with the local time
+                    let mut stamped = Vec::with_capacity(n + 32);
+                    for &b in &buf[..n] {
+                        if line_start {
+                            stamped.extend_from_slice(clock().as_bytes());
+                        }
+                        stamped.push(b);
+                        line_start = b == b'\n';
+                    }
+                    let _ = file.write_all(&stamped);
                     written += n as u64;
                     if written >= MAX_WRITTEN {
                         let _ = writeln!(file, "---- log full: the rest goes to the terminal only");
@@ -84,6 +94,17 @@ pub fn tee_output() -> Option<PathBuf> {
         finish();
     }));
     Some(path)
+}
+
+#[cfg(unix)]
+fn clock() -> String {
+    // SAFETY: localtime_r writes only into `tm`
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        format!("{:02}:{:02}:{:02} ", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
 }
 
 /// Gives stdout and stderr back to the terminal and waits until the log has every line.

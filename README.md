@@ -243,7 +243,7 @@ root = Shader(name: "cell", inputs: {cpu: $cpu}, series: {cores: $cores}, height
 | `SLIVER_ROUNDS_DIR` | `sliver stream` and `sliver chain` write the source and the host report of each round there |
 | `SLIVER_CONTEXT=transcript` | Send the old context (the log of every streamed line) instead of the folded state, for A/B tests |
 
-DeepSeek: the model is `deepseek-flash` (served by DeepSeek-V4.1-Flash). `deepseek-chat` and `deepseek-reasoner` are retired aliases of it. The fast tier uses it without reasoning, the deep tier with reasoning.
+DeepSeek: the model is `deepseek-flash`, served by DeepSeek-V4.1-Flash-1214 since 2026-12-14 (same name, same API). `deepseek-chat`, `deepseek-reasoner` and `deepseek-v4-flash` are retired aliases of it. The fast tier uses it without reasoning, the deep tier with reasoning.
 
 OpenRouter: `meta/muse-ember-1.1:free` costs nothing, but OpenRouter limits free models (requests per minute and per day), and the free endpoint may keep prompts. Rate-limited requests go to the next provider.
 
