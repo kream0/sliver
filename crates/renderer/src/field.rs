@@ -22,7 +22,8 @@ pub fn command_bar_text_box(chrome: &TrustedHostChromeState, atlas: &mut GlyphAt
 
 /// Width of the "Edit · title · vN" chip text, when the chip shows.
 pub(crate) fn mode_chip_width(chrome: &TrustedHostChromeState, atlas: &mut GlyphAtlas, bar: LayoutBox) -> Option<f32> {
-    (!chrome.stream_active && !chrome.target_label.is_empty() && bar.width > 420.0).then(|| {
+    // the idle bar with follow-ups gives the chip's room to the buttons
+    (!chrome.stream_active && !chrome.target_label.is_empty() && bar.width > 420.0 && !suggestions_visible(chrome)).then(|| {
         atlas
             .measure_width(&chrome.target_label, 11.5, FontFamily::SansSemiBold)
             .min(bar.width * 0.4)
@@ -40,30 +41,61 @@ pub struct BarSuggestions {
     pub chips: Vec<(LayoutBox, usize)>,
 }
 
-/// `None` while the bar is busy: focused, typed in, or streaming.
+fn suggestions_visible(chrome: &TrustedHostChromeState) -> bool {
+    !chrome.stream_active
+        && !chrome.command_focused
+        && chrome.command_input.is_empty()
+        && chrome.status_alert == 0
+        && !(chrome.suggestions.is_empty() && chrome.ask.is_empty())
+}
+
+/// `None` while the bar is busy (focused, typed in, streaming) or shows an alert.
 pub fn bar_suggestions(chrome: &TrustedHostChromeState, atlas: &mut GlyphAtlas, bar: LayoutBox) -> Option<BarSuggestions> {
-    if chrome.stream_active || chrome.command_focused || !chrome.command_input.is_empty() {
-        return None;
-    }
-    if chrome.suggestions.is_empty() && chrome.ask.is_empty() {
+    if !suggestions_visible(chrome) {
         return None;
     }
     let (text_x, text_w) = command_bar_text_box(chrome, atlas, bar);
+    // the buttons come first: the question gets the room they leave, at least 140 px
+    let widths: Vec<f32> = chrome
+        .suggestions
+        .iter()
+        .map(|s| (atlas.measure_width(s, CHIP_TEXT_SIZE, FontFamily::SansSemiBold) + 24.0).min(280.0))
+        .collect();
+    let mut shown = widths.len();
+    let total = |n: usize| widths[..n].iter().sum::<f32>() + 8.0 * n.saturating_sub(1) as f32;
+    while shown > 1 && total(shown) + 154.0 > text_w {
+        shown -= 1;
+    }
     let label = if chrome.ask.is_empty() { "Next:".to_string() } else { chrome.ask.clone() };
-    let room = if chrome.suggestions.is_empty() { text_w } else { text_w * 0.45 };
+    let room = if shown == 0 { text_w } else { (text_w - total(shown) - 14.0).max(0.0) };
+    let label = fit_with_ellipsis(atlas, &label, room);
     let label_w = atlas.measure_width(&label, BAR_TEXT_SIZE, FIELD_FAMILY).min(room);
     let mut x = text_x + label_w + 14.0;
-    let end = text_x + text_w;
-    let mut chips = Vec::new();
-    for (i, s) in chrome.suggestions.iter().enumerate() {
-        let w = (atlas.measure_width(s, CHIP_TEXT_SIZE, FontFamily::SansSemiBold) + 24.0).min(280.0);
-        if x + w > end {
-            break;
-        }
-        chips.push((LayoutBox { x, y: bar.y + 5.0, width: w, height: bar.height - 10.0 }, i));
-        x += w + 8.0;
-    }
+    let chips = widths[..shown]
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let b = LayoutBox { x, y: bar.y + 5.0, width: w, height: bar.height - 10.0 };
+            x += w + 8.0;
+            (b, i)
+        })
+        .collect();
     Some(BarSuggestions { label, label_x: text_x, label_w, chips })
+}
+
+fn fit_with_ellipsis(atlas: &mut GlyphAtlas, text: &str, room: f32) -> String {
+    if atlas.measure_width(text, BAR_TEXT_SIZE, FIELD_FAMILY) <= room {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t = format!("{}…", chars.iter().collect::<String>().trim_end());
+        if atlas.measure_width(&t, BAR_TEXT_SIZE, FIELD_FAMILY) <= room {
+            return t;
+        }
+    }
+    String::new()
 }
 
 pub fn setup_field_text_box(b: LayoutBox) -> (f32, f32) {

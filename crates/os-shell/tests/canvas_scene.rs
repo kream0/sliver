@@ -142,21 +142,29 @@ root = Stack(children: [Shader(name: "g", height: 400)])
 
 
 #[test]
-fn the_idle_bar_shows_the_question_and_one_button_per_follow_up() {
+fn the_idle_bar_shows_the_question_and_the_follow_ups_that_fit() {
     let mut rt = SliverRuntime::boot_in_memory().expect("boot runtime");
-    rt.load_openui_document("@meta { title: \"Lane racer\", ask: \"Arcade or realistic driving?\", next: [\"Make it realistic\", \"Add a night mode\", \"Add coins to collect\"] }\nroot = Stack(children: [Text(\"x\")])\n");
+    rt.load_openui_document("@meta { title: \"3D Car Game\", ask: \"Open road is in — add traffic to dodge or add ramps and jumps?\", next: [\"Add traffic to dodge\", \"Add a night mode with headlights\", \"Add ramps and jumps\", \"Add a lap timer\"] }\nroot = Stack(children: [Text(\"x\")])\n");
     let meta = rt.host.arena().meta.clone();
-    assert_eq!(meta.next.len(), 3);
+    assert_eq!(meta.next.len(), 4);
     rt.host.chrome.suggestions = meta.next;
     rt.host.chrome.ask = meta.ask.unwrap_or_default();
-    let mut gpu = HeadlessGpuSurfaceHost::new(1280, 720, DeploymentMode::HeadlessGpuAppliance).expect("gpu");
-    let bar = sliver_renderer::layout::host_command_bar_rect(1280.0);
+    rt.host.chrome.target_label = "Edit · 3D Car Game · v1".into();
+    let (w, h) = (1111u32, 700u32);
+    let mut gpu = HeadlessGpuSurfaceHost::new(w, h, DeploymentMode::HeadlessGpuAppliance).expect("gpu");
+    let bar = sliver_renderer::layout::host_command_bar_rect(w as f32);
     let s = sliver_renderer::field::bar_suggestions(&rt.host.chrome, &mut gpu.renderer.atlas, bar).expect("suggestions");
-    assert_eq!(s.chips.len(), 3);
-    assert!(s.chips.windows(2).all(|w| w[0].0.x + w[0].0.width < w[1].0.x));
+    assert!(s.chips.len() >= 3, "{}", s.chips.len());
+    assert!(s.label.starts_with("Open road"), "{}", s.label);
+    let last = s.chips.last().unwrap().0;
+    assert!(last.x + last.width <= bar.x + bar.width);
     rt.host.chrome.command_focused = true;
     assert!(sliver_renderer::field::bar_suggestions(&rt.host.chrome, &mut gpu.renderer.atlas, bar).is_none());
     rt.host.chrome.command_focused = false;
+    // an alert keeps the bar for itself
+    rt.host.chrome.status_alert = 2;
+    assert!(sliver_renderer::field::bar_suggestions(&rt.host.chrome, &mut gpu.renderer.atlas, bar).is_none());
+    rt.host.chrome.status_alert = 0;
     if let Some(out) = std::env::var_os("SLIVER_TEST_PNG") {
         gpu.export_png(&mut rt.host, &out).expect("png");
         rt.host.chrome.stream_active = true;
@@ -167,4 +175,16 @@ fn the_idle_bar_shows_the_question_and_one_button_per_follow_up() {
         thinking.set_extension("thinking.png");
         gpu.export_png(&mut rt.host, &thinking).expect("png");
     }
+}
+
+#[test]
+fn a_meta_line_without_follow_ups_clears_the_old_ones() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot runtime");
+    rt.load_openui_document("@meta { title: \"A\", ask: \"Which one?\", next: [\"Do b\"] }\nroot = Stack(children: [Text(\"x\")])\n");
+    assert_eq!(rt.host.arena().meta.next, vec!["Do b".to_string()]);
+    rt.host.ingest_stream_chunk("@meta { title: \"B\" }\n");
+    rt.host.finalize_stream();
+    let meta = &rt.host.arena().meta;
+    assert_eq!(meta.title.as_deref(), Some("B"));
+    assert!(meta.next.is_empty() && meta.ask.is_none());
 }

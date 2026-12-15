@@ -170,7 +170,7 @@ impl SharedAiTransport {
             }
             Some(dsl) if !dsl.trim().is_empty() => {
                 format!(
-                    "<workspace>\nThis block is the exact and complete current workspace. Edit this state only.\n{}\n</workspace>\n<request>{user_prompt}</request>\nAnswer with OpenUI Lang only: re-emit every statement you change or add, with its full new text. A statement you do not re-emit stays as it is. When the change makes the `@meta` title wrong, re-emit `@meta` with a new title.",
+                    "<workspace>\nThis block is the exact and complete current workspace. Edit this state only.\n{}\n</workspace>\n<request>{user_prompt}</request>\nAnswer with OpenUI Lang only: re-emit every statement you change or add, with its full new text. A statement you do not re-emit stays as it is. Re-emit the whole `@meta` line with a fresh `next` (and `ask` when a choice is open) for the new version, and a new title when the subject changes.",
                     dsl.trim_end()
                 )
             }

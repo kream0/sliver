@@ -1493,6 +1493,10 @@ impl DesktopKioskWindowApp {
         let chrome = &mut self.runtime.host.chrome;
         chrome.suggestions.clear();
         chrome.ask.clear();
+        // a turn that does not re-emit `@meta` must not show the follow-ups of the version before
+        let meta = &mut self.runtime.host.parser.arena.meta;
+        meta.next.clear();
+        meta.ask = None;
         self.start_stream(first, evolve);
     }
 
@@ -1529,7 +1533,10 @@ impl DesktopKioskWindowApp {
             self.refresh_history();
         }
 
-        self.unfocus();
+        // an automatic round leaves the field the user types in alone
+        if self.repairing.is_none() {
+            self.unfocus();
+        }
         let chrome = &mut self.runtime.host.chrome;
         chrome.stream_lines = 0;
         chrome.command_status.clear();
