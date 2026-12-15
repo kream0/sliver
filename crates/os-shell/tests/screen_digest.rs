@@ -56,3 +56,32 @@ fn the_digest_waits_for_the_data_before_it_calls_a_value_empty() {
     assert!(d.text().contains("`orders` not read") || d.text().contains("`orders` waiting"), "{}", d.text());
     assert!(d.data.is_empty(), "{:?}", d.data);
 }
+
+const TABS: &str = r#"@meta { title: "Monitor" }
+@state picked = ""
+@source gpu = { system: "gpu" }
+@compute gpu0 = ($gpu || []).length ? $gpu[0] : null
+@compute util = $gpu0 ? $gpu0.util + "%" : "—"
+@compute picked_name = $picked ? $picked.toUpperCase() : "—"
+root = Tabs(["Live", "GPU"], [live, gpuView], active: 0)
+live = Stack(children: [Text($gpu_error), Stat("Picked", $picked_name)])
+gpuView = Stack(children: [Stat("GPU util", $util)])
+"#;
+
+#[test]
+fn a_closed_tab_is_checked_and_values_the_user_has_not_set_are_not_bugs() {
+    let mut rt = SliverRuntime::boot_in_memory().unwrap();
+    rt.load_openui_document(TABS);
+    set(&mut rt, "gpu", json!({ "model": "M", "util": 12 }));
+    set(&mut rt, "gpu_status", json!("ok"));
+    set(&mut rt, "gpu_error", json!(""));
+    rt.sandbox.evaluate_all_computes(&mut rt.host);
+
+    let d = rt.screen_digest(1440, 900);
+    assert!(
+        d.data.iter().any(|p| p.contains("Stat \"GPU util\"") && p.contains("closed tab \"GPU\"")),
+        "{:?}",
+        d.data
+    );
+    assert_eq!(d.data.len(), 1, "{:?}", d.data);
+}

@@ -1002,8 +1002,16 @@ fn workspace_report(rt: &SliverRuntime) -> serde_json::Value {
         .iter()
         .filter_map(|(k, v)| v.as_array().map(|a| (k.clone(), a.len())))
         .max_by_key(|(_, n)| *n);
-    let screen = rt.screen_digest(1440, 900);
+    // SLIVER_SCREEN=WxH: the size of the workspace area to describe (1440x900 by default)
+    let (w, h) = std::env::var("SLIVER_SCREEN")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+        .unwrap_or((1440, 900));
+    let t0 = std::time::Instant::now();
+    let screen = rt.screen_digest(w, h);
+    let screen_us = t0.elapsed().as_micros() as u64;
     serde_json::json!({
+        "screen_us": screen_us,
         "title": arena.meta.title,
         "root": arena.root.is_some(),
         "screen": screen.lines,

@@ -39,6 +39,8 @@ impl ScreenDigest {
 const MAX_LINES: usize = 90;
 /// What a value shows before its data exists, or when a compute read a missing field.
 const PLACEHOLDERS: [&str; 9] = ["—", "-", "--", "–", "…", "...", "N/A", "n/a", "?"];
+/// keys the host writes next to each source
+const HOST_SUFFIXES: [&str; 5] = ["_status", "_error", "_updated", "_updated_ms", "_history"];
 /// words the host itself writes in the state (source statuses)
 const HOST_WORDS: [&str; 5] = ["ok", "error", "loading", "waiting", "idle"];
 const BROKEN: [&str; 5] = ["undefined", "NaN", "[object Object]", "Invalid Date", "null"];
@@ -137,7 +139,8 @@ impl Describer<'_> {
         self.page_bottom = self.page_bottom.max(b.y + b.height);
         let name = self.symbol(id);
         self.check_box(node, &name, b, parent);
-        if let Some(line) = self.describe(node, &name) {
+        self.check_values(node, &name, None);
+        if let Some(line) = self.describe(node) {
             let indent = "  ".repeat(depth.min(8));
             let name = name.as_deref().map(|n| format!("`{n}` ")).unwrap_or_default();
             self.out.lines.push(format!(
@@ -151,6 +154,10 @@ impl Describer<'_> {
         }
         let children: Vec<NodeId> = if node.kind == WidgetKind::Tabs {
             let active = resolve_active_tab_index(node, &self.host.state);
+            for (i, c) in node.children.iter().enumerate().filter(|(i, _)| *i != active) {
+                let tab = self.tab_label(node, i);
+                self.check_hidden(*c, &tab, 0);
+            }
             node.children.get(active).copied().into_iter().collect()
         } else {
             node.children.to_vec()
@@ -161,12 +168,32 @@ impl Describer<'_> {
         }
     }
 
+    /// A closed tab has no layout: only its values are checked.
+    fn check_hidden(&mut self, id: NodeId, tab: &str, depth: usize) {
+        let Some(node) = self.host.arena().nodes.get(id) else { return };
+        if depth > 28 {
+            return;
+        }
+        let name = self.symbol(id);
+        self.check_values(node, &name, Some(tab));
+        for c in node.children.iter() {
+            self.check_hidden(*c, tab, depth + 1);
+        }
+    }
+
+    fn tab_label(&self, tabs: &UiNode, i: usize) -> String {
+        match tabs.args.first() {
+            Some(PropValue::List(l)) => l.get(i).map(|p| self.mask(&self.host.state.resolve_text(p))).unwrap_or_default(),
+            _ => format!("{}", i + 1),
+        }
+    }
+
     fn symbol(&self, id: NodeId) -> Option<String> {
         self.host.arena().symbols.iter().find(|(_, v)| **v == id).map(|(k, _)| k.clone())
     }
 
     /// The widget's own line after its box, or `None` for a plain container.
-    fn describe(&mut self, node: &UiNode, name: &Option<String>) -> Option<String> {
+    fn describe(&mut self, node: &UiNode) -> Option<String> {
         let host = self.host;
         let state = &host.state;
         let text = |p: Option<&PropValue>| p.map(|p| state.resolve_text(p)).unwrap_or_default();
@@ -221,7 +248,6 @@ impl Describer<'_> {
                 let points: usize = series.iter().map(|(_, s)| s.len()).sum();
                 let title = text(node.named_props.get("title"));
                 let summary = if points == 0 {
-                    self.empty_with_data(node, name, series_prop, "has no points");
                     "empty, no points".to_string()
                 } else {
                     format!("{} series, {points} points", series.len())
@@ -231,9 +257,6 @@ impl Describer<'_> {
             WidgetKind::VirtualTable | WidgetKind::List | WidgetKind::Tree => {
                 let rows = node.args.first().map(|p| state.resolve_prop(p)).unwrap_or(Value::Null);
                 let n = rows.as_array().map_or(0, Vec::len);
-                if n == 0 {
-                    self.empty_with_data(node, name, node.args.first(), "has no rows");
-                }
                 let columns = match node.named_or_arg("columns", 1) {
                     Some(PropValue::List(c)) if node.kind == WidgetKind::VirtualTable => {
                         let c: Vec<String> = c.iter().map(|p| self.mask(&state.resolve_text(p))).collect();
@@ -310,40 +333,107 @@ impl Describer<'_> {
             WidgetKind::Chart => node.named_props.get("title"),
             _ => node.args.first(),
         };
-        p.filter(|p| matches!(p, PropValue::String(_)))
-            .map(|p| format!(" \"{}\"", self.host.state.resolve_text(p)))
-            .unwrap_or_default()
-    }
-
-    fn who(&self, node: &UiNode, name: &Option<String>) -> String {
-        match name {
-            Some(n) => format!("`{n}` ({}{})", node.kind.as_str(), self.label_of(node)),
-            None => format!("a {}{}", node.kind.as_str(), self.label_of(node)),
+        match p {
+            Some(PropValue::String(lit)) if lit.contains('$') => format!(" \"{}\"", self.mask(&self.host.state.resolve_text(p.unwrap()))),
+            Some(PropValue::String(lit)) => format!(" \"{}\"", lit.chars().take(60).collect::<String>()),
+            _ => String::new(),
         }
     }
 
-    /// A pointer to a compute or a state key: an undefined name is reported by the workspace check.
-    fn defined(&self, p: Option<&PropValue>) -> bool {
-        let Some(PropValue::StatePointer(ptr)) = p else { return false };
-        let root = ptr.trim_start_matches('$').split(['.', '[']).next().unwrap_or("");
-        self.host.arena().compute_by_target.contains_key(root) || self.host.state.get(root).is_some()
+    fn who(&self, node: &UiNode, name: &Option<String>, tab: Option<&str>) -> String {
+        let place = tab.map(|t| format!(" on the closed tab \"{t}\"")).unwrap_or_default();
+        match name {
+            Some(n) => format!("`{n}` ({}{}){place}", node.kind.as_str(), self.label_of(node)),
+            None => format!("a {}{}{place}", node.kind.as_str(), self.label_of(node)),
+        }
     }
 
-    fn empty_with_data(&mut self, node: &UiNode, name: &Option<String>, p: Option<&PropValue>, what: &str) {
-        if self.data_loaded && self.defined(p) {
-            let who = self.who(node, name);
+    /// The value comes from the sources only: a source itself, or a compute that reads sources
+    /// and no `@state` or `@input` key (those stay empty until the user acts). The keys the host
+    /// writes next to a source (`_status`, `_error`, `_updated`) are not data.
+    fn from_source(&self, p: Option<&PropValue>) -> bool {
+        let Some(PropValue::StatePointer(ptr)) = p else { return false };
+        let arena = self.host.arena();
+        let root_of = |k: &str| k.trim_start_matches('$').split(['.', '[']).next().unwrap_or("").to_string();
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![root_of(ptr)];
+        let mut reaches_source = false;
+        while let Some(k) = todo.pop() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            if arena.sources.contains_key(&k) {
+                reaches_source = true;
+                continue;
+            }
+            let host_key = arena
+                .sources
+                .keys()
+                .any(|s| HOST_SUFFIXES.iter().any(|suffix| k == format!("{s}{suffix}")));
+            if host_key || arena.inputs.contains_key(&k) || arena.initial_state.contains_key(&k) {
+                return false;
+            }
+            if let Some(c) = arena.compute_by_target.get(&k).and_then(|id| arena.computes.get(*id)) {
+                todo.extend(c.dependencies.iter().map(|d| root_of(d)));
+            }
+        }
+        reaches_source
+    }
+
+    /// Problems in what a widget shows, wherever it is: NaN or undefined, and, once the sources
+    /// answered, a value or a chart that their data leaves empty.
+    fn check_values(&mut self, node: &UiNode, name: &Option<String>, tab: Option<&str>) {
+        let host = self.host;
+        let state = &host.state;
+        let empty_note = "although the sources are loaded: its compute reads fields the data does not have \
+(check the field names against the source's data shape in the catalog)";
+        match node.kind {
+            WidgetKind::Chart | WidgetKind::Sparkline => {
+                let series_prop = if node.kind == WidgetKind::Sparkline { node.args.first() } else { node.args.get(1) };
+                let value = series_prop.map(|p| state.resolve_prop(p)).unwrap_or(Value::Null);
+                let (series, _) = crate::scene::chart_series(&value);
+                if self.data_loaded && series.iter().all(|(_, s)| s.is_empty()) && self.from_source(series_prop) {
+                    let who = self.who(node, name, tab);
+                    self.out.data.push(format!("{who} has no points {empty_note}"));
+                }
+                return;
+            }
+            WidgetKind::VirtualTable | WidgetKind::List | WidgetKind::Tree => {
+                let rows = node.args.first().map(|p| state.resolve_prop(p)).unwrap_or(Value::Null);
+                if self.data_loaded && rows.as_array().is_none_or(Vec::is_empty) && self.from_source(node.args.first()) {
+                    let who = self.who(node, name, tab);
+                    self.out.data.push(format!("{who} has no rows {empty_note}"));
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(p) = shown_value(node) else { return };
+        let raw = state.resolve_text(p);
+        let raw = raw.trim();
+        if BROKEN.contains(&raw) || raw.contains("NaN") || raw.contains("undefined") || raw.contains("[object Object]") {
+            let bad = BROKEN.iter().find(|w| raw.contains(*w)).unwrap_or(&"NaN");
+            let who = self.who(node, name, tab);
             self.out.data.push(format!(
-                "{who} {what} on screen although the sources are loaded: its compute reads fields the data does not have \
-(check the field names against the source's data shape in the catalog)"
+                "{who} shows \"{bad}\" on screen: its compute reads a missing field or does math on a missing value"
             ));
+        } else if self.data_loaded && (raw.is_empty() || PLACEHOLDERS.contains(&raw)) && self.from_source(Some(p)) {
+            let who = self.who(node, name, tab);
+            let shown = if raw.is_empty() { "—" } else { raw };
+            self.out.data.push(format!("{who} still shows \"{shown}\" {empty_note}"));
         }
     }
 
     /// Problems the host measures on one widget's box and text.
     fn check_box(&mut self, node: &UiNode, name: &Option<String>, b: LayoutBox, parent: Option<(NodeId, LayoutBox)>) {
         let (vw, _) = self.viewport;
-        let who = self.who(node, name);
-        if b.x + b.width > vw + 1.0 && b.x < vw {
+        let who = self.who(node, name, None);
+        if b.x >= vw {
+            self.out.layout.push(format!(
+                "{who} is entirely past the right edge of the window: the user cannot see it. The page does not scroll \
+sideways, so make the row fit the width"
+            ));
+        } else if b.x + b.width > vw + 1.0 {
             self.out.layout.push(format!(
                 "{who} goes past the right edge of the window ({:.0} px cut): the page does not scroll sideways, so make it fit the width",
                 b.x + b.width - vw
@@ -376,22 +466,6 @@ impl Describer<'_> {
         let Some(p) = value_prop else { return };
         let raw = state.resolve_text(p);
         let raw = raw.trim();
-        let from_state = !matches!(p, PropValue::String(_));
-        if BROKEN.contains(&raw) || raw.contains("NaN") || raw.contains("undefined") || raw.contains("[object Object]") {
-            let bad = BROKEN.iter().find(|w| raw.contains(*w)).unwrap_or(&"NaN");
-            self.out.data.push(format!(
-                "{who} shows \"{bad}\" on screen: its compute reads a missing field or does math on a missing value"
-            ));
-            return;
-        }
-        if from_state && self.data_loaded && self.defined(Some(p)) && (raw.is_empty() || PLACEHOLDERS.contains(&raw)) {
-            self.out.data.push(format!(
-                "{who} still shows \"{}\" although the sources are loaded: its compute reads fields the data does not \
-have (check the field names against the source's data shape in the catalog)",
-                if raw.is_empty() { "—" } else { raw }
-            ));
-            return;
-        }
         if room > 8.0 && !raw.is_empty() {
             let need = self.atlas.measure_width(raw, px, family);
             if need > room + 2.0 {
@@ -401,5 +475,14 @@ widget more room, or use a smaller `size`"
                 ));
             }
         }
+    }
+}
+
+/// The text a widget shows as its value.
+fn shown_value(node: &UiNode) -> Option<&PropValue> {
+    match node.kind {
+        WidgetKind::Text | WidgetKind::Title | WidgetKind::Badge | WidgetKind::Button => node.args.first(),
+        WidgetKind::Stat => node.named_or_arg("value", 1),
+        _ => None,
     }
 }
