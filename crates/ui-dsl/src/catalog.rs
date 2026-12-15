@@ -477,7 +477,7 @@ Input, Slider, Toggle, Checkbox or Select fades it and ignores clicks: disable a
 (Start while a run goes on, Next on the last page, Save with nothing to save) instead of hiding it or letting a click do nothing.\n\
 - Controls are widgets: never draw a button, a slider or a menu inside a shader or a canvas, the host cannot make it react. \
 Put the controls next to the view; a shader may still light up its own objects under `iMouse`.\n\
-- For a game or a simulation (something the user plays or watches move), put `goals` in `@meta`: 3 to 6 short checks a user can see on screen (\"the arrow keys steer the car\"). The host then plays each version and sends you what it saw, round by round, until the goals are met.\n\
+- For a game or a simulation (something the user plays or watches move), put `goals` in `@meta`: 3 to 6 short checks a user can see on screen (\"the arrow keys steer the car\"). The host then plays each version and sends you what it saw, round by round, until the goals are met. A tool, a form, a list, a timer or a dashboard gets no `goals`.\n\
 - Every `$pointer` a widget reads is a key of `@state` or the target of a `@compute`.\n\
 - Derive values with `@compute` (`@compute open_ct = $tasks.filter(t => !t.done).length`), not with paths like `$tasks.length`.\n\
 - In `@compute` and `@action`, write state keys as `$key`. An action assigns with `$key = value`.\n\

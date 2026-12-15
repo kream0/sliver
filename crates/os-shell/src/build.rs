@@ -13,6 +13,8 @@ pub struct BuildReport {
     pub play: PlayReport,
     /// `false` when the shader pixels could not be checked
     pub pixels_known: bool,
+    /// the workspace moves by itself or by keys: a shader, a canvas, or code that reads `$keys`
+    pub moves: bool,
 }
 
 impl BuildReport {
@@ -50,7 +52,14 @@ pub fn report(
             PlayReport::default()
         }
     };
-    BuildReport { problems, play, pixels_known }
+    let moves = play.game
+        || rt
+            .host
+            .arena()
+            .nodes
+            .values()
+            .any(|n| matches!(n.kind, sliver_ui_dsl::WidgetKind::Shader | sliver_ui_dsl::WidgetKind::Canvas2D));
+    BuildReport { problems, play, pixels_known, moves }
 }
 
 pub enum Step {
@@ -136,6 +145,13 @@ The next round writes the full version over it.)",
     }
 
     pub fn after(&mut self, source: &str, goals: &[String], report: &BuildReport, done_said: bool) -> Step {
+        // rounds are for games and simulations: goals on a workspace that does not move are ignored
+        let goals: &[String] = if !goals.is_empty() && !report.moves {
+            eprintln!("SLIVER build: goals ignored, nothing moves by itself or by keys");
+            &[]
+        } else {
+            goals
+        };
         let score = report.score();
         if self.best.as_ref().is_none_or(|(s, _)| score <= *s) {
             self.best = Some((score, source.to_string()));
