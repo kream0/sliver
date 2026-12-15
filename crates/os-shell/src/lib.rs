@@ -382,9 +382,10 @@ impl SliverRuntime {
         prompt: &str,
         tier: sliver_ai_bridge::TierChoice,
     ) -> Result<(RouteSelection, usize)> {
+        let screen = self.host.arena().root.is_some().then(|| self.screen_digest(1440, 900).text());
         let (route, count) = self
             .ai
-            .stream_intent_into_host(&mut self.host, prompt, tier)
+            .stream_intent_into_host(&mut self.host, prompt, tier, screen)
             .await?;
         self.heal_state_lines();
         self.ensure_host_keys();
@@ -910,8 +911,22 @@ impl SliverRuntime {
     /// The problems once real data is loaded, for a repair round. Every quoted part is removed
     /// (`'…'`): an error message can quote a column name or a value of the user's data. What
     /// remains is the workspace's own code, its names and the kind of each error.
+    /// What the user sees on a workspace area of `w`×`h` logical pixels, values masked.
+    pub fn screen_digest(&self, w: u32, h: u32) -> sliver_renderer::screen::ScreenDigest {
+        let mut layout = sliver_renderer::DirtyLayoutEngine::new();
+        layout.resolve_layout(self.host.arena(), &self.host.state, w.max(320), h.max(240));
+        let mut atlas = sliver_renderer::GlyphAtlas::new();
+        let sources = &self.host.arena().sources;
+        let loaded = !sources.is_empty()
+            && sources
+                .keys()
+                .all(|n| self.host.state.get(&format!("{n}_status")).and_then(Value::as_str) == Some("ok"));
+        sliver_renderer::screen::describe_screen(&self.host, &layout, &mut atlas, (w as f32, h as f32), loaded)
+    }
+
     pub fn data_problems(&self) -> Vec<String> {
         let mut problems: Vec<String> = self.problems_with(engine_error).iter().map(|p| strip_quoted(p)).collect();
+        problems.extend(self.screen_digest(1440, 900).data);
         let arena = self.host.arena();
         for (source, key) in self.stuck_sources() {
             let picks: Vec<String> = arena

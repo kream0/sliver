@@ -27,10 +27,14 @@ use crate::SLOW_SHADER_MARK as SLOW_MARK;
 /// the workspace after its play, where a game draws more objects.
 pub fn report(
     rt: &SliverRuntime,
+    area: (u32, u32),
     pixels: Option<Vec<String>>,
     mut probe: impl FnMut(&mut SliverRuntime) -> Option<Vec<String>>,
 ) -> BuildReport {
     let mut problems = rt.workspace_problems();
+    let screen = rt.screen_digest(area.0, area.1);
+    problems.extend(screen.layout);
+    problems.extend(screen.data);
     let pixels_known = pixels.is_some();
     problems.extend(pixels.unwrap_or_default());
     let play = match playtest(&rt.host.arena().canonical_source()) {

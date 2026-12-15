@@ -38,6 +38,8 @@ pub struct PreparedStream {
     api_key: Option<String>,
     pub prompt: String,
     pub existing_dsl: Option<String>,
+    /// what the user sees, described by the host, sent after the workspace of an edit
+    pub screen: Option<String>,
     transport: SharedAiTransport,
     cache: Arc<PromptCacheManager>,
 }
@@ -61,7 +63,15 @@ impl PreparedStream {
         while let Some((route, key)) = attempts.next() {
             let result = self
                 .transport
-                .attempt(&route, key.as_deref(), &self.cache, &self.prompt, self.existing_dsl.as_deref(), tx.clone())
+                .attempt(
+                    &route,
+                    key.as_deref(),
+                    &self.cache,
+                    &self.prompt,
+                    self.existing_dsl.as_deref(),
+                    self.screen.as_deref(),
+                    tx.clone(),
+                )
                 .await;
             let failure = match result {
                 Ok(()) => return Ok(()),
@@ -138,6 +148,7 @@ impl AiBridge {
                 let raw = std::env::var("SLIVER_CONTEXT").is_ok_and(|v| v == "transcript");
                 if raw || folded.trim().is_empty() { host.dsl_transcript.clone() } else { folded }
             }),
+            screen: None,
             transport: self.transport.clone(),
             cache: Arc::clone(&self.cache),
         }
@@ -176,8 +187,12 @@ impl AiBridge {
         host: &mut HostCore,
         prompt: &str,
         tier: TierChoice,
+        screen: Option<String>,
     ) -> Result<(RouteSelection, usize)> {
-        let job = self.prepare_stream(host, prompt, tier);
+        let mut job = self.prepare_stream(host, prompt, tier);
+        if job.existing_dsl.is_some() {
+            job.screen = screen;
+        }
         let routes = job.routes();
         let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
 
@@ -243,7 +258,7 @@ mod tests {
         let mut bridge = AiBridge::new().unwrap();
 
         let (_route, patches) = bridge
-            .stream_intent_into_host(&mut host, "build quant market orderbook", TierChoice::Auto)
+            .stream_intent_into_host(&mut host, "build quant market orderbook", TierChoice::Auto, None)
             .await
             .unwrap();
         assert!(patches >= 6);

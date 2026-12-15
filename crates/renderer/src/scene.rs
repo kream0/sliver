@@ -1693,7 +1693,7 @@ fn axis_number(v: f32) -> String {
 /// Series and x labels from the shapes models write:
 /// `[3, 5]`; `[[3, 5], [4, 6]]`; `[{name, data: [...]}]`; `{hi: [...], lo: [...]}`;
 /// records `[{day: "Mon", value: 3}]` (a value field) or `[{day: "Mon", hi: 3, lo: 1}]` (one series per numeric field).
-fn chart_series(v: &Value) -> (Vec<(Option<String>, Vec<f32>)>, Option<Vec<String>>) {
+pub(crate) fn chart_series(v: &Value) -> (Vec<(Option<String>, Vec<f32>)>, Option<Vec<String>>) {
     const VALUE_KEYS: [&str; 7] = ["value", "y", "amount", "total", "count", "v", "val"];
     const SERIES_KEYS: [&str; 5] = ["points", "data", "values", "series", "y"];
     const NAME_KEYS: [&str; 4] = ["name", "label", "title", "key"];

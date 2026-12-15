@@ -366,6 +366,13 @@ impl DesktopKioskWindowApp {
     }
 
     /// Viewport in logical pixels, as the layout sees it.
+    /// The workspace area: the window under the command bar, less the history column.
+    fn guest_viewport(&self) -> (u32, u32) {
+        let (w, h) = self.logical_viewport();
+        let history = sliver_renderer::layout::history_width(&self.runtime.host.chrome.history, w);
+        ((w - history).max(1.0) as u32, h.max(1.0) as u32)
+    }
+
     fn logical_viewport(&self) -> (f32, f32) {
         let scale = self.scale_factor() as f32;
         self.surface_config.as_ref().map_or((0.0, 0.0), |c| {
@@ -1758,10 +1765,15 @@ impl DesktopKioskWindowApp {
         chrome.command_status.clear();
         chrome.status_alert = 0;
 
-        let job = self
+        let (gw, gh) = self.guest_viewport();
+        let screen = (evolve && self.runtime.host.arena().root.is_some()).then(|| self.runtime.screen_digest(gw, gh).text());
+        let mut job = self
             .runtime
             .ai
             .prepare_stream(&mut self.runtime.host, &prompt, std::mem::take(&mut self.stream_tier));
+        if job.existing_dsl.is_some() {
+            job.screen = screen;
+        }
         self.stream_route = format!("{} :: {}", job.route.provider.name(), job.route.model_id);
         self.stream_started = Some(Instant::now());
         self.first_line_seen = false;
@@ -1938,7 +1950,8 @@ impl DesktopKioskWindowApp {
             Some(r) => self.runtime.shader_probe(r, vw.max(1.0) as u32, vh.max(1.0) as u32),
             None => Some(Vec::new()),
         };
-        let report = crate::build::report(&self.runtime, pixels, |played| {
+        let (gw, gh) = self.guest_viewport();
+        let report = crate::build::report(&self.runtime, (gw, gh), pixels, |played| {
             self.renderer.as_mut().and_then(|r| played.shader_probe(r, vw.max(1.0) as u32, vh.max(1.0) as u32))
         });
         for p in report.play.failures.iter().chain(&report.problems) {

@@ -44,6 +44,11 @@ pub enum AiStreamPacket {
     },
 }
 
+/// Heads the `<screen>` block of an edit request.
+const SCREEN_INTRO: &str = "What the user sees now, measured by the host on the layout. Data values are masked: \
+9 stands for a digit, x for a letter of a value from the state. Use it to see what the workspace looks like, \
+what is cut or empty, and which tab is open.";
+
 /// A failed attempt. `emitted`: text already reached the host, so another provider must not
 /// start over on top of it.
 #[derive(Debug)]
@@ -103,7 +108,7 @@ impl SharedAiTransport {
         existing_dsl: Option<&str>,
         tx: mpsc::Sender<AiStreamPacket>,
     ) -> Result<()> {
-        self.attempt(route, None, cache_mgr, user_prompt, existing_dsl, tx)
+        self.attempt(route, None, cache_mgr, user_prompt, existing_dsl, None, tx)
             .await
             .map_err(|e| e.error)
     }
@@ -117,11 +122,12 @@ impl SharedAiTransport {
         cache_mgr: &PromptCacheManager,
         user_prompt: &str,
         existing_dsl: Option<&str>,
+        screen: Option<&str>,
         tx: mpsc::Sender<AiStreamPacket>,
     ) -> std::result::Result<(), AttemptError> {
         let mut emitted_bytes = 0usize;
         let result = self
-            .attempt_inner(route, api_key, cache_mgr, user_prompt, existing_dsl, tx, &mut emitted_bytes)
+            .attempt_inner(route, api_key, cache_mgr, user_prompt, existing_dsl, screen, tx, &mut emitted_bytes)
             .await;
         match result {
             Ok(()) if emitted_bytes == 0 => Err(AttemptError {
@@ -144,6 +150,7 @@ impl SharedAiTransport {
         cache_mgr: &PromptCacheManager,
         user_prompt: &str,
         existing_dsl: Option<&str>,
+        screen: Option<&str>,
         tx: mpsc::Sender<AiStreamPacket>,
         emitted_bytes: &mut usize,
     ) -> Result<()> {
@@ -169,8 +176,15 @@ impl SharedAiTransport {
                 format!("Active OpenUI Workspace:\n{dsl}\n\nUser Intent: {user_prompt}")
             }
             Some(dsl) if !dsl.trim().is_empty() => {
+                if let Some(s) = screen {
+                    eprintln!("SLIVER ai: edit with the screen ({} lines, {} chars)", s.lines().count(), s.len());
+                }
+                let screen = screen
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("<screen>\n{SCREEN_INTRO}\n{}\n</screen>\n", s.trim_end()))
+                    .unwrap_or_default();
                 format!(
-                    "<workspace>\nThis block is the exact and complete current workspace. Edit this state only.\n{}\n</workspace>\n<request>{user_prompt}</request>\nAnswer with OpenUI Lang only: re-emit every statement you change or add, with its full new text. A statement you do not re-emit stays as it is. Re-emit the whole `@meta` line with a fresh `next` (and `ask` when a choice is open) for the new version, and a new title when the subject changes.",
+                    "<workspace>\nThis block is the exact and complete current workspace. Edit this state only.\n{}\n</workspace>\n{screen}<request>{user_prompt}</request>\nAnswer with OpenUI Lang only: re-emit every statement you change or add, with its full new text. A statement you do not re-emit stays as it is. Re-emit the whole `@meta` line with a fresh `next` (and `ask` when a choice is open) for the new version, and a new title when the subject changes.",
                     dsl.trim_end()
                 )
             }

@@ -152,7 +152,13 @@ A chip at the left of the bar shows what `Enter` does: `Edit · <title> · v3`, 
 
 ### Prompts, versions and history
 
-- **Context of an edit:** the model gets the current workspace, with one statement per name (`sliver fold` prints it), and the new request. It does not get the earlier prompts or the earlier versions. The model answers with the statements it changes or adds; the others stay.
+- **Context of an edit:** the model gets the current workspace, with one statement per name (`sliver fold` prints it), a description of the screen, and the new request. It does not get the earlier prompts or the earlier versions. The model answers with the statements it changes or adds; the others stay.
+- **Description of the screen:** the host lays the workspace out at the size of the window and writes what the user sees, as text, in a `<screen>` block. No image leaves the computer.
+  - Each visible widget gets one line: its kind, its name, its box in logical pixels, its label, and its state (open tab, disabled control, number of rows or chart points, source status, setup panel).
+  - Values from the state are masked: a digit becomes `9`, a word that the workspace source does not contain becomes `x`. A typed value shows only its length (`filled (14 chars)`).
+  - The block ends with what the host measures as wrong: a text cut by its box, a widget past the right edge, a child that overflows its card, a value still at `—` or a chart without points once every source has answered, `NaN` or `undefined` on screen.
+  - The same problems go into the repair and build rounds, so the model corrects the interface too, not only its code. Problems that need the data wait for the sources: the window sends them in its one repair round on loaded data.
+  - `sliver check` prints the description (`screen`) and its problems (`screen_problems`).
 - **Versions:** each prompt makes one version. The history column shows one card per version: the prompt, the mode (`New`, `Edit`, `Restore`), a summary of the changed statements, the model and the duration.
 - **Navigation:** a click on a card shows that version. `Restore` adds a copy of an older version as the newest one. Nothing is deleted. A prompt sent from an older version uses that version as its base.
 - **Re-run / Edit:** `Re-run` sends the prompt of a card again from the same base. `Edit` puts the prompt in the bar first.

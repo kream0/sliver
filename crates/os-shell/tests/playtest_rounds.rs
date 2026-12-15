@@ -132,7 +132,7 @@ fn a_deep_request_starts_with_a_fast_draft_then_the_full_version() {
 fn the_report_plays_the_canonical_source() {
     let mut rt = SliverRuntime::boot_in_memory().expect("boot");
     rt.load_openui_document(DEAD_GAME);
-    let r = report(&rt, Some(Vec::new()), |_| None);
+    let r = report(&rt, (1440, 900), Some(Vec::new()), |_| None);
     assert!(r.score() >= 2, "{:?} {:?}", r.problems, r.play.failures);
 }
 

@@ -318,7 +318,7 @@ async fn build_rounds(rt: &mut SliverRuntime, mut lp: sliver_os_shell::build::Bu
     loop {
         let done_said = std::mem::take(&mut rt.host.parser.arena.done_said);
         let pixels = probe_pixels(rt, gpu);
-        let rep = report(rt, pixels, |played| probe_pixels(played, gpu));
+        let rep = report(rt, (1440, 900), pixels, |played| probe_pixels(played, gpu));
         let source = rt.host.arena().canonical_source();
         let goals = rt.host.arena().meta.goals.clone();
         if let Some(d) = &dump {
@@ -1002,9 +1002,12 @@ fn workspace_report(rt: &SliverRuntime) -> serde_json::Value {
         .iter()
         .filter_map(|(k, v)| v.as_array().map(|a| (k.clone(), a.len())))
         .max_by_key(|(_, n)| *n);
+    let screen = rt.screen_digest(1440, 900);
     serde_json::json!({
         "title": arena.meta.title,
         "root": arena.root.is_some(),
+        "screen": screen.lines,
+        "screen_problems": screen.layout.iter().chain(&screen.data).collect::<Vec<_>>(),
         "widgets": arena.nodes.len(),
         "kinds": kinds,
         "computes": arena.computes.len(),
