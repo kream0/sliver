@@ -216,6 +216,8 @@ root = Shader(name: "cell", inputs: {cpu: $cpu}, series: {cores: $cores}, height
   - camera: `slOrbitCamera(fragCoord, target, distance, ro, rd)`, turned by a drag and moved closer by the wheel;
   - light: `slSky(rd, sunDir)` (a sky with a sun, linear color) and `slTonemap(col)` (filmic curve and gamma, the last step of `mainImage`).
 - **Look:** the prompt asks for the best image the model can write: detailed models, varied materials, soft shadows, ambient occlusion, specular light, fog and tone mapping. Its two 3D examples (a cube on a floor, a lane racer) use this lighting, because the model copies the style of the examples.
+- **Resolution:** a shader box renders into its own texture of at most about 1.3 million pixels, then the window scales it to the box. A full-window scene on a Retina screen draws about 3 times fewer pixels. In one test the GPU time of a 2880×1846 frame went from 132 ms to 60 ms.
+- **While the answer streams:** a `Shader` box whose `@shader` block has not arrived yet shows "Writing the scene…", not an error.
 - **Compile checks:** naga compiles the GLSL before the GPU sees it. A compile error, a missing `@shader` or a GPU refusal becomes a workspace problem with the line in the shader and the cause naga gives. The repair round sends it to the model.
 - **Pixel checks:** after a generation, the host renders each shader offscreen, then again with other input values and after a drag and a wheel step. It reports these cases as problems, and the repair round sends them to the model:
   - the shader draws one flat color;

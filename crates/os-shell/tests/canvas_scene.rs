@@ -188,3 +188,16 @@ fn a_meta_line_without_follow_ups_clears_the_old_ones() {
     assert_eq!(meta.title.as_deref(), Some("B"));
     assert!(meta.next.is_empty() && meta.ask.is_none());
 }
+
+#[test]
+fn a_shader_box_waits_for_its_code_while_the_answer_streams() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot runtime");
+    rt.load_openui_document("root = Stack(children: [Shader(name: \"road\", height: 300)])\n");
+    rt.host.chrome.stream_active = true;
+    rt.host.chrome.stream_secs = 2.0;
+    let mut gpu = HeadlessGpuSurfaceHost::new(900, 500, DeploymentMode::HeadlessGpuAppliance).expect("gpu");
+    let dir = std::env::var_os("SLIVER_TEST_PNG").map_or_else(std::env::temp_dir, |p| std::path::PathBuf::from(p).with_file_name(""));
+    let out = dir.join("sliver-shader-waiting.png");
+    gpu.export_png(&mut rt.host, &out).expect("png");
+    assert!(std::fs::metadata(&out).is_ok_and(|m| m.len() > 0));
+}

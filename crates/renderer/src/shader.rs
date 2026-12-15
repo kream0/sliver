@@ -359,6 +359,20 @@ pub fn emit_shader_widget(
     let ray_scene = code.contains("slOrbitCamera") || (has_word(code, "ro") && has_word(code, "rd"));
     let (module, key) = match compiled {
         Ok(ok) => ok,
+        // `root` streams before the `@shader` block: the box waits for it, it is not an error yet
+        Err(_) if chrome.stream_active && !shaders.contains_key(&name) => {
+            let msg = "Writing the scene…";
+            let w = atlas.measure_width(msg, 14.0, FontFamily::SansRegular);
+            let y = b.y + (b.height * 0.5 - 10.0).max(12.0);
+            emit_text(out, atlas, msg, b.x + ((b.width - w) * 0.5).max(14.0), y, 14.0, b.width - 28.0, FontFamily::SansRegular, note);
+            let seg = (b.width * 0.25).max(60.0);
+            let x = b.x + (chrome.stream_secs * 0.35).fract() * (b.width + seg) - seg;
+            let (x0, x1) = (x.max(b.x + 10.0), (x + seg).min(b.x + b.width - 10.0));
+            if x1 > x0 {
+                out.push(GpuInstance::sdf_rect(x0, y + 26.0, x1 - x0, 2.0, 1.0, note, note, 0.0, note));
+            }
+            return None;
+        }
         Err(e) => {
             let text: String = format!("Shader: {e}").chars().take(160).collect();
             emit_text(out, atlas, &text, b.x + 14.0, b.y + 12.0, 12.5, b.width - 28.0, FontFamily::Mono, note);

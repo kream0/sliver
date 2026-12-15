@@ -15,12 +15,48 @@ fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> 
 }
 ";
 
+// a raymarched scene costs per pixel: a big Retina box renders at most this many, then scales up
+const SHADER_PIXEL_BUDGET: f32 = 1_300_000.0;
+
+const BLIT_WGSL: &str = "struct BlitOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex
+fn vs_blit(@builtin(vertex_index) i: u32) -> BlitOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: BlitOut;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+@group(0) @binding(0) var blit_tex: texture_2d<f32>;
+@group(0) @binding(1) var blit_sampler: sampler;
+@fragment
+fn fs_blit(i: BlitOut) -> @location(0) vec4<f32> {
+    return textureSample(blit_tex, blit_sampler, i.uv);
+}
+";
+
 /// GPU buffers of one shader drawn in a frame (the n-th shader uses the n-th slot).
 struct ShaderSlot {
     uniform: wgpu::Buffer,
     data: wgpu::Buffer,
     data_cap: usize,
     bind_group: wgpu::BindGroup,
+    target: Option<ShaderTarget>,
+}
+
+/// The texture a shader renders into, then drawn scaled into its box.
+struct ShaderTarget {
+    size: (u32, u32),
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    blit: wgpu::BindGroup,
+}
+
+/// Size of the texture a shader box renders into, in pixels.
+fn shader_render_size(rect: crate::layout::LayoutBox, scale: f32) -> (u32, u32) {
+    let (w, h) = ((rect.width * scale).max(1.0), (rect.height * scale).max(1.0));
+    let f = (SHADER_PIXEL_BUDGET / (w * h)).sqrt().min(1.0);
+    ((w * f).round().clamp(1.0, 4096.0) as u32, (h * f).round().clamp(1.0, 4096.0) as u32)
 }
 
 #[repr(C)]
@@ -47,6 +83,9 @@ pub struct WgpuVectorRenderer {
     shader_bgl: wgpu::BindGroupLayout,
     shader_layout: wgpu::PipelineLayout,
     shader_vs: wgpu::ShaderModule,
+    blit_bgl: wgpu::BindGroupLayout,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_sampler: wgpu::Sampler,
     /// Pipelines of model-written shaders by source key, or why the GPU refused one.
     shader_pipelines: HashMap<u64, Result<wgpu::RenderPipeline, String>>,
     shader_slots: Vec<ShaderSlot>,
@@ -241,10 +280,76 @@ impl WgpuVectorRenderer {
             source: wgpu::ShaderSource::Wgsl(FULLSCREEN_VS.into()),
         });
 
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sliver-blit-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let blit_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sliver-blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sliver-blit-layout"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sliver-blit-pipeline"),
+            layout: Some(&blit_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_module,
+                entry_point: Some("vs_blit"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_module,
+                entry_point: Some("fs_blit"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    // the shader texture holds color times coverage (rounded corners)
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sliver-blit-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         Ok(Self {
             shader_bgl,
             shader_layout,
             shader_vs,
+            blit_bgl,
+            blit_pipeline,
+            blit_sampler,
             shader_pipelines: HashMap::new(),
             shader_slots: Vec::new(),
             instance,
@@ -354,19 +459,45 @@ impl WgpuVectorRenderer {
                         wgpu::BindGroupEntry { binding: 1, resource: data.as_entire_binding() },
                     ],
                 });
-                let slot = ShaderSlot { uniform, data, data_cap: cap, bind_group };
+                let slot = ShaderSlot { uniform, data, data_cap: cap, bind_group, target: None };
                 if i < self.shader_slots.len() {
                     self.shader_slots[i] = slot;
                 } else {
                     self.shader_slots.push(slot);
                 }
             }
+            let size = shader_render_size(d.rect, scale);
+            if self.shader_slots[i].target.as_ref().is_none_or(|t| t.size != size) {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sliver-shader-target"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.target_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let blit = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sliver-blit-bg"),
+                    layout: &self.blit_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_sampler) },
+                    ],
+                });
+                self.shader_slots[i].target = Some(ShaderTarget { size, _texture: texture, view, blit });
+            }
+            // the shader sees its own texture: pixels of that texture, origin at its corner
+            let s = size.0 as f32 / d.rect.width.max(1.0);
             let mut u = d.uniform;
-            u.resolution = u.resolution.map(|v| v * scale);
-            u.origin = u.origin.map(|v| v * scale);
-            u.radius *= scale;
-            u.mouse = [u.mouse[0] * scale, u.mouse[1] * scale, u.mouse[2], u.mouse[3]];
-            u.view = [u.view[0] * scale, u.view[1] * scale, u.view[2], u.view[3]];
+            u.resolution = [size.0 as f32, size.1 as f32];
+            u.origin = [0.0, 0.0];
+            u.radius *= s;
+            u.mouse = [u.mouse[0] * s, u.mouse[1] * s, u.mouse[2], u.mouse[3]];
+            u.view = [u.view[0] * s, u.view[1] * s, u.view[2], u.view[3]];
             u.srgb = f32::from(u8::from(self.target_format.remove_srgb_suffix() != self.target_format));
             let slot = &self.shader_slots[i];
             self.queue.write_buffer(&slot.uniform, 0, bytemuck::bytes_of(&u));
@@ -457,6 +588,30 @@ impl WgpuVectorRenderer {
                 label: Some("sliver-frame-encoder"),
             });
 
+        for (i, d) in scene.shaders.iter().enumerate() {
+            let (Some(Ok(pipeline)), Some(target)) =
+                (self.shader_pipelines.get(&d.key), self.shader_slots[i].target.as_ref())
+            else {
+                continue;
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sliver-shader-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.shader_slots[i].bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sliver-two-tier-pass"),
@@ -490,7 +645,9 @@ impl WgpuVectorRenderer {
             if guest_len > 0 && height > chrome_y {
                 let mut next = 0u32;
                 for (i, d) in scene.shaders.iter().enumerate() {
-                    let Some(Ok(pipeline)) = self.shader_pipelines.get(&d.key) else {
+                    let (Some(Ok(_)), Some(target)) =
+                        (self.shader_pipelines.get(&d.key), self.shader_slots[i].target.as_ref())
+                    else {
                         continue;
                     };
                     let at = (d.at.min(guest_len)) as u32;
@@ -507,10 +664,16 @@ impl WgpuVectorRenderer {
                     let x1 = (((d.rect.x + d.rect.width) * scale).ceil().max(0.0) as u32).min(width);
                     let y1 = (((d.rect.y + d.rect.height) * scale).ceil().max(0.0) as u32).clamp(chrome_y, height);
                     if x1 > x0 && y1 > y0 {
-                        rpass.set_pipeline(pipeline);
-                        rpass.set_bind_group(0, &self.shader_slots[i].bind_group, &[]);
+                        let (vx, vy) = ((d.rect.x * scale).round(), (d.rect.y * scale).round());
+                        let (vw, vh) = ((d.rect.width * scale).max(1.0), (d.rect.height * scale).max(1.0));
+                        // at full size the texture maps pixel to pixel
+                        let (vw, vh) = if target.size.0 as f32 >= vw.round() { (target.size.0 as f32, target.size.1 as f32) } else { (vw, vh) };
+                        rpass.set_pipeline(&self.blit_pipeline);
+                        rpass.set_bind_group(0, &target.blit, &[]);
+                        rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                         rpass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                         rpass.draw(0..3, 0..1);
+                        rpass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
                     }
                 }
                 if (guest_len as u32) > next {

@@ -1556,9 +1556,12 @@ impl DesktopKioskWindowApp {
             (Some(_), None) => "Repair".to_string(),
             _ => String::new(),
         };
-        match self.repairing {
-            Some(n) => println!("SLIVER desktop: repair round for {n} problem(s) with {}", self.stream_route),
-            None => println!("SLIVER desktop: streaming \"{prompt}\" with {}", self.stream_route),
+        match (self.repairing, self.runtime.host.chrome.stream_round.as_str()) {
+            (Some(_), round) if !round.is_empty() && round != "Repair" => {
+                println!("SLIVER desktop: {round} with {}", self.stream_route)
+            }
+            (Some(n), _) => println!("SLIVER desktop: repair round for {n} problem(s) with {}", self.stream_route),
+            (None, _) => println!("SLIVER desktop: streaming \"{prompt}\" with {}", self.stream_route),
         }
 
         self.tokio.spawn(async move {
