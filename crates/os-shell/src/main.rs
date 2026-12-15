@@ -300,9 +300,15 @@ fn probe_pixels(rt: &mut SliverRuntime, gpu: &mut Option<HeadlessGpuSurfaceHost>
 }
 
 /// Rounds after a prompt's answer, as in the window. Returns the rounds sent.
-async fn build_rounds(rt: &mut SliverRuntime, prompt: &str, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> u32 {
-    use sliver_os_shell::build::{BuildLoop, Step, report};
-    let mut lp = BuildLoop::new(prompt);
+/// The rounds of `prompt`, and the first answer it streams: a deep request starts with a fast draft.
+fn plan_request(rt: &SliverRuntime, prompt: &str) -> sliver_os_shell::build::BuildLoop {
+    let has_existing = rt.host.arena().root.is_some();
+    let deep = rt.ai.auto_tier(&rt.host, prompt, has_existing) == sliver_ai_bridge::ModelTier::Deep;
+    sliver_os_shell::build::BuildLoop::new(prompt, deep)
+}
+
+async fn build_rounds(rt: &mut SliverRuntime, mut lp: sliver_os_shell::build::BuildLoop, gpu: &mut Option<HeadlessGpuSurfaceHost>) -> u32 {
+    use sliver_os_shell::build::{Step, report};
     // SLIVER_ROUNDS_DIR: the source and the report of each round, for evaluations
     let dump = std::env::var_os("SLIVER_ROUNDS_DIR").map(std::path::PathBuf::from);
     loop {
@@ -323,8 +329,8 @@ async fn build_rounds(rt: &mut SliverRuntime, prompt: &str, gpu: &mut Option<Hea
         }
         match lp.after(&source, &goals, &rep, done_said) {
             Step::Round(p) => {
-                let deep = !goals.is_empty() || (rep.play.game && !rep.play.failures.is_empty());
-                if rt.stream_intent(&p, deep).await.is_err() {
+                eprintln!("SLIVER build: {} with the {:?} tier", lp.label(), lp.next_tier);
+                if rt.stream_intent(&p, lp.next_tier).await.is_err() {
                     if let Some(src) = lp.best_source().map(str::to_string) {
                         rt.host.state = sliver_host_core::ReactiveStateStore::new();
                         rt.load_openui_document(&src);
@@ -442,7 +448,8 @@ async fn run_gpu_render_cli(args: &[String]) -> Result<()> {
 async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
     let mut rt = SliverRuntime::boot_in_memory()?;
     let t0 = Instant::now();
-    let (route, patches) = rt.stream_intent(prompt, false).await?;
+    let lp = plan_request(&rt, prompt);
+    let (route, patches) = rt.stream_intent(&lp.first_prompt(), lp.first_tier()).await?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let save_us = rt.host.save_current_app("last-streamed-app")?;
 
@@ -466,7 +473,7 @@ async fn run_progressive_stream_cli(prompt: &str) -> Result<()> {
     if patches > 0 {
         println!("Problems found  : {}", problems_with_pixels(&mut rt, &mut gpu).len());
         let t1 = Instant::now();
-        let rounds = build_rounds(&mut rt, prompt, &mut gpu).await;
+        let rounds = build_rounds(&mut rt, lp, &mut gpu).await;
         let left = problems_with_pixels(&mut rt, &mut gpu);
         println!(
             "Build rounds    : {rounds} in {:.0} ms, {} problem(s) left",
@@ -513,12 +520,13 @@ async fn run_chain_cli(args: &[String]) -> Result<()> {
     let mut gpu: Option<HeadlessGpuSurfaceHost> = None;
     for (n, prompt) in prompts.iter().enumerate() {
         let t0 = Instant::now();
-        let result = rt.stream_intent(prompt, false).await;
+        let lp = plan_request(&rt, prompt);
+        let result = rt.stream_intent(&lp.first_prompt(), lp.first_tier()).await;
         let (model, lines, error) = match &result {
             Ok((route, count)) => (route.model_id.clone(), *count, None),
             Err(e) => (String::new(), 0, Some(format!("{e:#}"))),
         };
-        let rounds = if error.is_none() { build_rounds(&mut rt, prompt, &mut gpu).await } else { 0 };
+        let rounds = if error.is_none() { build_rounds(&mut rt, lp, &mut gpu).await } else { 0 };
         let repaired = rounds > 0;
         let state = rt.host.arena().canonical_source();
         if let Some(d) = &out_dir {
@@ -888,7 +896,7 @@ async fn check_workspace_live(path: &str, args: &[String]) -> Result<serde_json:
             break;
         }
         let t0 = Instant::now();
-        let result = rt.stream_intent(&sliver_os_shell::repair_prompt(&problems), false).await;
+        let result = rt.stream_intent(&sliver_os_shell::repair_prompt(&problems), sliver_ai_bridge::TierChoice::Auto).await;
         repairs.push(serde_json::json!({
             "problems": problems,
             "ok": result.is_ok(),

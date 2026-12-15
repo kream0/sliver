@@ -22,7 +22,7 @@ use crate::SliverRuntime;
 use crate::sources::SourceManager;
 use anyhow::Result;
 use serde_json::Value;
-use sliver_ai_bridge::{AiBridge, AiStreamPacket};
+use sliver_ai_bridge::{AiBridge, AiStreamPacket, ModelTier, TierChoice};
 use sliver_host_core::{SetupFieldKind, UiEvent};
 use crate::history::{History, TurnMode};
 use crate::text_edit::{self, EditOp, UndoStack};
@@ -153,8 +153,8 @@ pub struct DesktopKioskWindowApp {
     repairing: Option<usize>,
     /// rounds of the request on screen; `None` once it finished
     build: Option<crate::build::BuildLoop>,
-    /// the next stream goes to the deep tier
-    stream_deep: bool,
+    stream_tier: TierChoice,
+    first_line_seen: bool,
     /// keys held down, given to the workspace as `$keys`
     held_keys: BTreeSet<String>,
     /// Sources the model already fixed in this window.
@@ -236,7 +236,8 @@ impl DesktopKioskWindowApp {
             stream_route: String::new(),
             repairing: None,
             build: None,
-            stream_deep: false,
+            stream_tier: TierChoice::Auto,
+            first_line_seen: false,
             held_keys: BTreeSet::new(),
             source_fixes: Default::default(),
             data_repair_done: false,
@@ -263,6 +264,7 @@ impl DesktopKioskWindowApp {
             if let Some(v) = h.current().or_else(|| h.latest()).cloned() {
                 self.runtime.load_openui_document(&v.state);
                 self.runtime.host.chrome.workspace_title = v.title.clone();
+                self.refresh_suggestions();
             }
             self.history = h;
             if self.history.current.is_none() && !self.history.versions.is_empty() {
@@ -841,6 +843,14 @@ impl DesktopKioskWindowApp {
 
         let bar = host_command_bar_rect(vw);
         if bar.width >= HOST_COMMAND_BAR_MIN_WIDTH && bar.contains(cx, cy) {
+            let chip = self.renderer.as_mut().and_then(|r| {
+                let s = sliver_renderer::field::bar_suggestions(&self.runtime.host.chrome, &mut r.atlas, bar)?;
+                s.chips.iter().find(|(b, _)| b.contains(cx, cy)).map(|(_, i)| *i)
+            });
+            if let Some(i) = chip {
+                self.send_suggestion(i);
+                return;
+            }
             let fresh = self.focused_field() != Some(FieldRef::Command);
             self.focus_command_bar();
             self.click_in_field(cx, cy, fresh);
@@ -1472,8 +1482,36 @@ impl DesktopKioskWindowApp {
             started: Instant::now(),
             repairs: 0,
         });
-        self.build = Some(crate::build::BuildLoop::new(&prompt));
-        self.start_stream(prompt, evolve);
+        let deep = self.runtime.ai.auto_tier(&self.runtime.host, &prompt, evolve) == ModelTier::Deep;
+        let lp = crate::build::BuildLoop::new(&prompt, deep);
+        self.stream_tier = lp.first_tier();
+        let first = lp.first_prompt();
+        if lp.in_draft() {
+            println!("SLIVER desktop: deep request: a fast draft first, then the full version");
+        }
+        self.build = Some(lp);
+        let chrome = &mut self.runtime.host.chrome;
+        chrome.suggestions.clear();
+        chrome.ask.clear();
+        self.start_stream(first, evolve);
+    }
+
+    /// The follow-ups and the question of the version on screen, from its `@meta`.
+    fn refresh_suggestions(&mut self) {
+        let meta = self.runtime.host.arena().meta.clone();
+        let chrome = &mut self.runtime.host.chrome;
+        chrome.suggestions = meta.next;
+        chrome.ask = meta.ask.unwrap_or_default();
+    }
+
+    /// A follow-up button in the bar: sent as an edit of the version on screen.
+    fn send_suggestion(&mut self, index: usize) {
+        let Some(text) = self.runtime.host.chrome.suggestions.get(index).cloned() else {
+            return;
+        };
+        println!("SLIVER desktop: follow-up chosen: {text}");
+        self.runtime.host.chrome.command_input = text;
+        self.submit_prompt(true);
     }
 
     fn start_stream(&mut self, prompt: String, evolve: bool) {
@@ -1500,12 +1538,14 @@ impl DesktopKioskWindowApp {
         let job = self
             .runtime
             .ai
-            .prepare_stream(&mut self.runtime.host, &prompt, std::mem::take(&mut self.stream_deep));
+            .prepare_stream(&mut self.runtime.host, &prompt, std::mem::take(&mut self.stream_tier));
         self.stream_route = format!("{} :: {}", job.route.provider.name(), job.route.model_id);
         self.stream_started = Some(Instant::now());
+        self.first_line_seen = false;
         self.runtime.host.chrome.stream_secs = 0.0;
+        self.runtime.host.chrome.stream_thought.clear();
         self.runtime.host.chrome.stream_round = match (&self.repairing, &self.build) {
-            (Some(_), Some(b)) => format!("Round {} of {}", b.round, b.cap),
+            (_, Some(b)) if self.repairing.is_some() || b.in_draft() => b.label(),
             (Some(_), None) => "Repair".to_string(),
             _ => String::new(),
         };
@@ -1543,12 +1583,30 @@ impl DesktopKioskWindowApp {
                 self.set_alert(format!("{failed}: {reason} · trying {next}"), 1);
                 self.request_redraw();
             }
+            AiStreamPacket::Thinking { chunk } => {
+                let thought = &mut self.runtime.host.chrome.stream_thought;
+                for c in chunk.chars() {
+                    let c = if c.is_whitespace() { ' ' } else { c };
+                    if !(c == ' ' && thought.ends_with(' ')) {
+                        thought.push(c);
+                    }
+                }
+                if thought.len() > 600 {
+                    let cut = thought.char_indices().map(|(i, _)| i).find(|&i| i >= thought.len() - 400).unwrap_or(0);
+                    thought.drain(..cut);
+                }
+                return;
+            }
             _ => {}
         }
         let committed = AiBridge::apply_stream_packet(&mut self.runtime.host, pkt);
         // `Finished` clears `stream_active`; the bar keeps the progress until `StreamDone`.
         self.runtime.host.chrome.stream_active = true;
         if committed > 0 {
+            if !std::mem::replace(&mut self.first_line_seen, true) {
+                let secs = self.stream_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                println!("SLIVER desktop: first line on screen after {secs:.1} s");
+            }
             self.runtime.ensure_host_keys();
             self.runtime.host.chrome.stream_lines += committed;
             self.runtime.sandbox.evaluate_all_computes(&mut self.runtime.host);
@@ -1578,8 +1636,8 @@ impl DesktopKioskWindowApp {
                 if let Some(turn) = &mut self.turn {
                     turn.repairs += 1;
                 }
-                let (round, cap) = self.build.as_ref().map_or((1, 1), |b| (b.round, b.cap));
-                self.set_status(format!("Round {round} of {cap}: improving with what the host saw (Esc stops after it)…"));
+                let label = self.build.as_ref().map_or_else(|| "Round 1".to_string(), |b| b.label());
+                self.set_status(format!("{label}: improving with what the host saw (Esc stops after it)…"));
                 self.start_stream(prompt, true);
                 return;
             }
@@ -1663,7 +1721,7 @@ impl DesktopKioskWindowApp {
         match lp.after(&source, &goals, &report, done_said) {
             crate::build::Step::Round(prompt) => {
                 self.repairing = Some(report.score());
-                self.stream_deep = !goals.is_empty() || (report.play.game && !report.play.failures.is_empty());
+                self.stream_tier = lp.next_tier;
                 self.build = Some(lp);
                 Some(prompt)
             }
@@ -1683,6 +1741,7 @@ impl DesktopKioskWindowApp {
     /// A stream ended with OpenUI lines: a prompt adds a version, an automatic repair changes the
     /// version on screen.
     fn record_turn_end(&mut self) {
+        self.refresh_suggestions();
         let state = self.runtime.host.arena().canonical_source();
         let title = self.runtime.host.chrome.workspace_title.clone();
         let model = self.stream_route.rsplit(":: ").next().unwrap_or_default().to_string();
@@ -1740,6 +1799,7 @@ impl DesktopKioskWindowApp {
         self.runtime.host.state = sliver_host_core::ReactiveStateStore::new();
         self.runtime.load_openui_document(&v.state);
         self.runtime.host.chrome.workspace_title = v.title.clone();
+        self.refresh_suggestions();
         // What waited for the previous version does not apply to this one.
         self.timer_failed.clear();
         self.timer_due.clear();

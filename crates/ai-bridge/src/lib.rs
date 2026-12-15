@@ -11,7 +11,7 @@ pub use mcp::{
 };
 pub use prompt_cache::{PromptCacheManager, PromptCacheStats};
 pub use router::{
-    AiProvider, ModelTier, RouteSelection, TwoTierModelRouter, model_for_provider_and_tier,
+    AiProvider, ModelTier, RouteSelection, TierChoice, TwoTierModelRouter, model_for_provider_and_tier,
 };
 pub use transport::{AiStreamPacket, SharedAiTransport};
 
@@ -105,13 +105,13 @@ impl AiBridge {
         &self,
         host: &mut HostCore,
         prompt: &str,
-        force_deep_tier: bool,
+        tier: TierChoice,
     ) -> PreparedStream {
         // A workspace without `root` (a repair round) still sends its source to the model.
         let has_existing = host.arena().root.is_some() || !host.dsl_transcript.trim().is_empty();
         let mut chain = self
             .router
-            .route_chain(prompt, has_existing, force_deep_tier, &host.vault)
+            .route_chain(prompt, has_existing, tier, &host.vault)
             .into_iter()
             .map(|r| {
                 let key = r.provider.secret_key_name().and_then(|k| host.vault.get_for_host_transport(k));
@@ -143,6 +143,11 @@ impl AiBridge {
         }
     }
 
+    /// The tier the router picks for `prompt`, before any stream starts.
+    pub fn auto_tier(&self, host: &HostCore, prompt: &str, has_existing: bool) -> ModelTier {
+        self.router.route(prompt, has_existing, TierChoice::Auto, &host.vault).tier
+    }
+
     /// Applies one stream packet to the host and returns the number of AST patches it committed.
     pub fn apply_stream_packet(host: &mut HostCore, pkt: AiStreamPacket) -> usize {
         match pkt {
@@ -150,7 +155,7 @@ impl AiBridge {
                 host.chrome.active_provider = format!("{provider} ({model})");
                 0
             }
-            AiStreamPacket::Retry { .. } => 0,
+            AiStreamPacket::Retry { .. } | AiStreamPacket::Thinking { .. } => 0,
             AiStreamPacket::FirstToken { ttft_ms } => {
                 host.chrome.last_ttft_ms = ttft_ms;
                 0
@@ -170,9 +175,9 @@ impl AiBridge {
         &self,
         host: &mut HostCore,
         prompt: &str,
-        force_deep_tier: bool,
+        tier: TierChoice,
     ) -> Result<(RouteSelection, usize)> {
-        let job = self.prepare_stream(host, prompt, force_deep_tier);
+        let job = self.prepare_stream(host, prompt, tier);
         let routes = job.routes();
         let (tx, mut rx) = mpsc::channel::<AiStreamPacket>(64);
 
@@ -220,13 +225,13 @@ mod tests {
         let vault = sliver_host_core::HostSecretVault::new("test.sliver");
         let router = TwoTierModelRouter::new(None);
 
-        let fast = router.route("tweak filter slider color", true, false, &vault);
+        let fast = router.route("tweak filter slider color", true, TierChoice::Auto, &vault);
         assert_eq!(fast.tier, ModelTier::Fast);
 
         let deep = router.route(
             "architect a multi-panel quant orderbook analytics workspace",
             false,
-            false,
+            TierChoice::Auto,
             &vault,
         );
         assert_eq!(deep.tier, ModelTier::Deep);
@@ -238,7 +243,7 @@ mod tests {
         let mut bridge = AiBridge::new().unwrap();
 
         let (_route, patches) = bridge
-            .stream_intent_into_host(&mut host, "build quant market orderbook", false)
+            .stream_intent_into_host(&mut host, "build quant market orderbook", TierChoice::Auto)
             .await
             .unwrap();
         assert!(patches >= 6);

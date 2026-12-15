@@ -339,9 +339,8 @@ impl SliverRuntime {
                 prompt,
                 force_deep_tier,
             } => {
-                let _ = self
-                    .stream_intent(&prompt, force_deep_tier)
-                    .await?;
+                let tier = if force_deep_tier { sliver_ai_bridge::TierChoice::Deep } else { sliver_ai_bridge::TierChoice::Auto };
+                let _ = self.stream_intent(&prompt, tier).await?;
             }
             UiEvent::Undo => {
                 if let Some(plan) = self.host.state.undo(&mut self.host.parser.arena) {
@@ -376,11 +375,11 @@ impl SliverRuntime {
     pub async fn stream_intent(
         &mut self,
         prompt: &str,
-        force_deep_tier: bool,
+        tier: sliver_ai_bridge::TierChoice,
     ) -> Result<(RouteSelection, usize)> {
         let (route, count) = self
             .ai
-            .stream_intent_into_host(&mut self.host, prompt, force_deep_tier)
+            .stream_intent_into_host(&mut self.host, prompt, tier)
             .await?;
         self.heal_state_lines();
         self.ensure_host_keys();

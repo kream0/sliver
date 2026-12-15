@@ -26,6 +26,10 @@ pub enum AiStreamPacket {
     TextDelta {
         chunk: String,
     },
+    /// reasoning text, before the answer
+    Thinking {
+        chunk: String,
+    },
     /// `failed` sent nothing usable; the request goes to `next`.
     Retry {
         failed: String,
@@ -203,6 +207,7 @@ impl SharedAiTransport {
 
         let mut stream = chat_res.stream;
         let mut saw_first = false;
+        let mut first_text_s = 0.0f64;
         let mut cached_tokens = 0u64;
 
         loop {
@@ -216,6 +221,7 @@ impl SharedAiTransport {
                 ChatStreamEvent::Chunk(chunk) => {
                     if !saw_first {
                         saw_first = true;
+                        first_text_s = t0.elapsed().as_secs_f64();
                         let _ = tx
                             .send(AiStreamPacket::FirstToken {
                                 ttft_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -233,14 +239,21 @@ impl SharedAiTransport {
                         break;
                     }
                 }
+                ChatStreamEvent::ReasoningChunk(chunk) => {
+                    if tx.send(AiStreamPacket::Thinking { chunk: chunk.content }).await.is_err() {
+                        break;
+                    }
+                }
                 ChatStreamEvent::End(end) => {
                     if let Some(usage) = end.captured_usage {
                         eprintln!(
-                            "SLIVER ai: {} answered: {} prompt tokens ({} cached), {} completion tokens",
+                            "SLIVER ai: {} answered: {} prompt tokens ({} cached), {} completion tokens ({} reasoning), first text after {:.1} s",
                             route.model_id,
                             usage.prompt_tokens.unwrap_or(0),
                             usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens).unwrap_or(0),
                             usage.completion_tokens.unwrap_or(0),
+                            usage.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens).unwrap_or(0),
+                            first_text_s,
                         );
                         if let Some(c) = usage
                             .prompt_tokens_details

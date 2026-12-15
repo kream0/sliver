@@ -168,6 +168,15 @@ pub struct TrustedHostChromeState {
     /// "Round 2 of 4" while a build round streams
     #[serde(skip)]
     pub stream_round: String,
+    /// end of the model's reasoning text while it thinks
+    #[serde(skip)]
+    pub stream_thought: String,
+    /// follow-ups from the model's `@meta next`, as buttons in the bar
+    #[serde(skip)]
+    pub suggestions: Vec<String>,
+    /// the model's question from `@meta ask`
+    #[serde(skip)]
+    pub ask: String,
     /// Panel where the host asks for the data the workspace needs. Never serialised: it can hold
     /// a secret being typed.
     #[serde(skip)]
@@ -287,6 +296,9 @@ impl Default for TrustedHostChromeState {
             stream_lines: 0,
             stream_secs: 0.0,
             stream_round: String::new(),
+            stream_thought: String::new(),
+            suggestions: Vec::new(),
+            ask: String::new(),
             setup: SetupPanel::default(),
             history: HistoryPanel::default(),
             target_label: String::new(),

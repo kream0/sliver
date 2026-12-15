@@ -119,6 +119,18 @@ void slOrbitCamera(vec2 fragCoord, vec3 target, float dist, out vec3 ro, out vec
     vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;
     rd = normalize(uv.x * rt + uv.y * up + 1.6 * fw);
 }
+vec3 slSky(vec3 rd, vec3 sun) {
+    float h = clamp(rd.y, -0.2, 1.0);
+    vec3 sky = mix(vec3(0.62, 0.70, 0.80), vec3(0.16, 0.34, 0.70), pow(max(h, 0.0), 0.6));
+    sky = mix(sky, vec3(0.30, 0.28, 0.26), clamp(-h * 5.0, 0.0, 1.0));
+    float s = max(dot(rd, sun), 0.0);
+    return sky + vec3(1.0, 0.75, 0.45) * (pow(s, 8.0) * 0.25 + pow(s, 600.0) * 8.0);
+}
+vec3 slTonemap(vec3 c) {
+    c = max(c, vec3(0.0));
+    c = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14);
+    return pow(clamp(c, 0.0, 1.0), vec3(0.4545));
+}
 ";
 
 const PRELUDE_MAIN: &str = r"

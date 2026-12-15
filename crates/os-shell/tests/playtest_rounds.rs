@@ -59,22 +59,22 @@ fn rounds_stop_when_clean_and_done_when_unchanged_or_at_the_cap() {
     let goals = vec!["a goal".to_string()];
 
     // no goals and clean: one call
-    let mut lp = BuildLoop::new("a clock");
+    let mut lp = BuildLoop::new("a clock", false);
     assert!(matches!(lp.after("v1", &[], &clean, false), Step::Finish { revert: None }));
 
     // no goals with a problem: one repair, then stop
-    let mut lp = BuildLoop::new("a clock");
+    let mut lp = BuildLoop::new("a clock", false);
     assert!(matches!(lp.after("v1", &[], &dirty, false), Step::Round(_)));
     assert!(matches!(lp.after("v2", &[], &dirty, false), Step::Finish { .. }));
 
     // goals: rounds go on while the source changes, stop on `@done` when clean
-    let mut lp = BuildLoop::new("a game");
+    let mut lp = BuildLoop::new("a game", false);
     assert!(matches!(lp.after("v1", &goals, &clean, false), Step::Round(_)));
     assert!(matches!(lp.after("v2", &goals, &clean, false), Step::Round(_)));
     assert!(matches!(lp.after("v3", &goals, &clean, true), Step::Finish { revert: None }));
 
     // no change ends the rounds; a worse last round gives the best one back
-    let mut lp = BuildLoop::new("a game");
+    let mut lp = BuildLoop::new("a game", false);
     assert!(matches!(lp.after("v1", &goals, &clean, false), Step::Round(_)));
     match lp.after("v2", &goals, &dirty, false) {
         Step::Round(p) => assert!(p.contains("Fix first") && p.contains("Build round 2 of 4"), "{p}"),
@@ -86,7 +86,7 @@ fn rounds_stop_when_clean_and_done_when_unchanged_or_at_the_cap() {
     }
 
     // the cap
-    let mut lp = BuildLoop::new("a game");
+    let mut lp = BuildLoop::new("a game", false);
     let mut rounds = 0;
     for v in 0..10 {
         match lp.after(&format!("v{v}"), &goals, &clean, false) {
@@ -95,6 +95,37 @@ fn rounds_stop_when_clean_and_done_when_unchanged_or_at_the_cap() {
         }
     }
     assert_eq!(rounds, sliver_os_shell::build::MAX_ROUNDS);
+}
+
+#[test]
+fn a_deep_request_starts_with_a_fast_draft_then_the_full_version() {
+    use sliver_ai_bridge::TierChoice;
+    let clean = BuildReport { pixels_known: true, ..Default::default() };
+    let goals = vec!["the arrow keys steer".to_string()];
+
+    let mut lp = BuildLoop::new("a 3d car game", true);
+    assert_eq!(lp.first_tier(), TierChoice::Fast);
+    assert!(lp.in_draft() && lp.first_prompt().contains("quick draft"));
+    // a clean draft still gets the full version, on the deep tier
+    match lp.after("draft", &[], &clean, false) {
+        Step::Round(p) => assert!(p.contains("quick draft") && p.contains("real version"), "{p}"),
+        Step::Finish { .. } => panic!("expected the full version"),
+    }
+    assert_eq!(lp.next_tier, TierChoice::Deep);
+    assert!(lp.label().starts_with("Full version"));
+    // with goals, the rounds go on on the deep tier
+    assert!(matches!(lp.after("full", &goals, &clean, false), Step::Round(_)));
+    assert_eq!(lp.next_tier, TierChoice::Deep);
+
+    // without goals, a clean full version ends the request
+    let mut lp = BuildLoop::new("an analytics dashboard", true);
+    assert!(matches!(lp.after("draft", &[], &clean, false), Step::Round(_)));
+    assert!(matches!(lp.after("full", &[], &clean, false), Step::Finish { revert: None }));
+
+    // a request the router keeps on the fast tier streams once, as before
+    let lp = BuildLoop::new("make the button red", false);
+    assert_eq!(lp.first_tier(), TierChoice::Auto);
+    assert_eq!(lp.first_prompt(), "make the button red");
 }
 
 #[test]
@@ -121,7 +152,7 @@ root = Stack(children: [Button("Run query", @run_query), Button("Categories", @c
 fn play_failures_without_keys_get_one_repair_not_four_rounds() {
     let mut r = BuildReport { pixels_known: true, ..Default::default() };
     r.play.failures.push("a timer fails".into());
-    let mut lp = BuildLoop::new("a dashboard");
+    let mut lp = BuildLoop::new("a dashboard", false);
     assert!(matches!(lp.after("v1", &[], &r, false), Step::Round(_)));
     assert!(matches!(lp.after("v2", &[], &r, false), Step::Finish { .. }));
 }
@@ -161,6 +192,6 @@ fn a_workspace_with_a_source_gets_no_blind_rounds() {
     let mut r = BuildReport { pixels_known: true, ..Default::default() };
     r.play.offline = true;
     let goals = vec!["a goal".to_string()];
-    let mut lp = BuildLoop::new("weather");
+    let mut lp = BuildLoop::new("weather", false);
     assert!(matches!(lp.after("v1", &goals, &r, false), Step::Finish { revert: None }));
 }

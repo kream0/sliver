@@ -423,14 +423,27 @@ fn emit_host_command_bar(
     if chrome.stream_active {
         let round = if chrome.stream_round.is_empty() { String::new() } else { format!("{}  ·  ", chrome.stream_round) };
         let secs = chrome.stream_secs.max(0.0);
-        let msg = if chrome.stream_lines == 0 {
+        let thinking = chrome.stream_lines == 0;
+        let msg = if thinking {
             let dots = ["", ".", "..", "..."][(secs * 2.0) as usize % 4];
-            let esc = if chrome.stream_round.starts_with("Round") { "  ·  Esc: no more rounds" } else { "" };
-            format!("{round}Thinking with {}{dots}  ·  {secs:.0} s{esc}", chrome.active_provider)
+            format!("{round}Thinking{dots}  ·  {secs:.0} s")
         } else {
-            format!("{round}Generating with {}  ·  {} lines  ·  {secs:.0} s", chrome.active_provider, chrome.stream_lines)
+            format!("{round}Writing  ·  {} lines  ·  {secs:.0} s", chrome.stream_lines)
         };
         emit_text(out, atlas, &msg, text_x, text_y, size, text_w, family, COL_ACCENT_CYAN);
+        // the end of the reasoning, so the wait shows what the model works on
+        let used = atlas.measure_width(&msg, size, family) + 18.0;
+        if thinking && !chrome.stream_thought.is_empty() && text_w - used > 120.0 {
+            let room = text_w - used;
+            let chars: Vec<char> = chrome.stream_thought.chars().collect();
+            let mut first = chars.len().saturating_sub(220);
+            while first < chars.len() && atlas.measure_width(&chars[first..].iter().collect::<String>(), size, FontFamily::SansRegular) > room - 12.0 {
+                first += 4;
+            }
+            let tail: String = chars[first.min(chars.len())..].iter().collect();
+            let tail = if first > 0 { format!("…{}", tail.trim_start()) } else { tail };
+            emit_text(out, atlas, &tail, text_x + used, text_y, size, room, FontFamily::SansRegular, COL_TEXT_MUTED);
+        }
         let seg = (bar.width * 0.18).max(40.0);
         let x = bar.x + ((secs * 0.45).fract() * (bar.width + seg)) - seg;
         let x0 = x.max(bar.x + 4.0);
@@ -458,6 +471,27 @@ fn emit_host_command_bar(
                     COL_TEXT_MUTED,
                 );
             }
+        }
+        return;
+    }
+
+    if let Some(s) = crate::field::bar_suggestions(chrome, atlas, bar) {
+        let ink = if chrome.ask.is_empty() { COL_TEXT_MUTED } else { COL_TEXT_PRIMARY };
+        emit_text(out, atlas, &s.label, s.label_x, text_y, size, s.label_w + 2.0, family, ink);
+        for (b, i) in &s.chips {
+            let fill = [0.10, 0.17, 0.30, 1.0];
+            out.push(GpuInstance::sdf_rect(b.x, b.y, b.width, b.height, b.height * 0.5, fill, fill, 1.0, COL_ACCENT_BLUE));
+            emit_text(
+                out,
+                atlas,
+                &chrome.suggestions[*i],
+                b.x + 12.0,
+                b.y + (b.height - crate::field::CHIP_TEXT_SIZE) * 0.5 - 1.0,
+                crate::field::CHIP_TEXT_SIZE,
+                b.width - 20.0,
+                FontFamily::SansSemiBold,
+                COL_ACCENT_CYAN,
+            );
         }
         return;
     }

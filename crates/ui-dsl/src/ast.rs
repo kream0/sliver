@@ -348,6 +348,12 @@ pub struct WorkspaceMeta {
     pub requested_capabilities: Vec<String>,
     #[serde(default)]
     pub goals: Vec<String>,
+    /// follow-ups the host offers as buttons when the answer ends
+    #[serde(default)]
+    pub next: Vec<String>,
+    /// a question the model asks the user, shown with `next`
+    #[serde(default)]
+    pub ask: Option<String>,
 }
 
 /// `@source name = { url: "https://...{$key}...", every: 300, pick: "data.items", headers: {...} }`.

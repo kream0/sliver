@@ -78,6 +78,15 @@ pub struct TwoTierModelRouter {
     preferred_provider: Option<AiProvider>,
 }
 
+/// The tier a stream asks for: the router's choice from the prompt, or a forced one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TierChoice {
+    #[default]
+    Auto,
+    Fast,
+    Deep,
+}
+
 impl TwoTierModelRouter {
     pub fn new(preferred_provider: Option<AiProvider>) -> Self {
         Self { preferred_provider }
@@ -88,7 +97,7 @@ impl TwoTierModelRouter {
         &self,
         prompt: &str,
         has_existing_workspace: bool,
-        force_deep: bool,
+        choice: TierChoice,
         vault: &HostSecretVault,
     ) -> RouteSelection {
         let lower = prompt.to_ascii_lowercase();
@@ -140,10 +149,11 @@ impl TwoTierModelRouter {
             }
         }
 
-        let tier = if force_deep || score >= 40 {
-            ModelTier::Deep
-        } else {
-            ModelTier::Fast
+        let tier = match choice {
+            TierChoice::Deep => ModelTier::Deep,
+            TierChoice::Fast => ModelTier::Fast,
+            TierChoice::Auto if score >= 40 => ModelTier::Deep,
+            TierChoice::Auto => ModelTier::Fast,
         };
 
         let provider = self.select_available_provider(vault);
@@ -156,10 +166,10 @@ impl TwoTierModelRouter {
         &self,
         prompt: &str,
         has_existing_workspace: bool,
-        force_deep: bool,
+        choice: TierChoice,
         vault: &HostSecretVault,
     ) -> Vec<RouteSelection> {
-        let first = self.route(prompt, has_existing_workspace, force_deep, vault);
+        let first = self.route(prompt, has_existing_workspace, choice, vault);
         let (tier, score) = (first.tier, first.complexity_score);
         let mut chain = vec![first];
         for candidate in self.cloud_order() {

@@ -140,3 +140,31 @@ root = Stack(children: [Shader(name: "g", height: 400)])
     assert!(problems.iter().any(|p| p.contains("shows no object")), "{problems:?}");
 }
 
+
+#[test]
+fn the_idle_bar_shows_the_question_and_one_button_per_follow_up() {
+    let mut rt = SliverRuntime::boot_in_memory().expect("boot runtime");
+    rt.load_openui_document("@meta { title: \"Lane racer\", ask: \"Arcade or realistic driving?\", next: [\"Make it realistic\", \"Add a night mode\", \"Add coins to collect\"] }\nroot = Stack(children: [Text(\"x\")])\n");
+    let meta = rt.host.arena().meta.clone();
+    assert_eq!(meta.next.len(), 3);
+    rt.host.chrome.suggestions = meta.next;
+    rt.host.chrome.ask = meta.ask.unwrap_or_default();
+    let mut gpu = HeadlessGpuSurfaceHost::new(1280, 720, DeploymentMode::HeadlessGpuAppliance).expect("gpu");
+    let bar = sliver_renderer::layout::host_command_bar_rect(1280.0);
+    let s = sliver_renderer::field::bar_suggestions(&rt.host.chrome, &mut gpu.renderer.atlas, bar).expect("suggestions");
+    assert_eq!(s.chips.len(), 3);
+    assert!(s.chips.windows(2).all(|w| w[0].0.x + w[0].0.width < w[1].0.x));
+    rt.host.chrome.command_focused = true;
+    assert!(sliver_renderer::field::bar_suggestions(&rt.host.chrome, &mut gpu.renderer.atlas, bar).is_none());
+    rt.host.chrome.command_focused = false;
+    if let Some(out) = std::env::var_os("SLIVER_TEST_PNG") {
+        gpu.export_png(&mut rt.host, &out).expect("png");
+        rt.host.chrome.stream_active = true;
+        rt.host.chrome.stream_round = "Full version (round 1 of 4)".into();
+        rt.host.chrome.stream_secs = 23.0;
+        rt.host.chrome.stream_thought = "The draft has the road and the car. I will add wheels, headlights and soft shadows, then make the blocks look like trucks".into();
+        let mut thinking = std::path::PathBuf::from(&out);
+        thinking.set_extension("thinking.png");
+        gpu.export_png(&mut rt.host, &thinking).expect("png");
+    }
+}

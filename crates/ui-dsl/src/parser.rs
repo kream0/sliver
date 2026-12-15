@@ -517,6 +517,18 @@ pub fn commit_statement(arena: &mut UiTreeArena, line: &str, line_no: usize) -> 
                     if let Some(PropValue::List(goals)) = map.get("goals") {
                         arena.meta.goals = goals.iter().filter_map(|g| g.as_str().map(str::to_string)).take(10).collect();
                     }
+                    if let Some(PropValue::List(next)) = map.get("next") {
+                        arena.meta.next = next
+                            .iter()
+                            .filter_map(|g| g.as_str().map(|s| s.trim().chars().take(80).collect::<String>()))
+                            .filter(|s| !s.is_empty())
+                            .take(4)
+                            .collect();
+                    }
+                    if let Some(a) = map.get("ask").and_then(PropValue::as_str) {
+                        let a = a.trim();
+                        arena.meta.ask = (!a.is_empty()).then(|| a.chars().take(140).collect());
+                    }
                     if let Some(PropValue::List(caps)) = map.get("capabilities") {
                         arena.meta.requested_capabilities = caps
                             .iter()
