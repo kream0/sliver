@@ -974,7 +974,12 @@ impl SliverRuntime {
     }
 
     pub fn data_problems(&self) -> Vec<String> {
-        let mut problems: Vec<String> = self.problems_with(engine_error).iter().map(|p| strip_quoted(p)).collect();
+        // a script error on loaded data may quote a value; the host's own source messages quote only the workspace
+        let mut problems: Vec<String> = self
+            .problems_with(engine_error)
+            .iter()
+            .map(|p| if p.starts_with("`@source ") { p.clone() } else { strip_quoted(p) })
+            .collect();
         problems.extend(self.screen_digest(1440, 900).data);
         let arena = self.host.arena();
         for (source, key) in self.stuck_sources() {
@@ -994,6 +999,24 @@ loaded. Check how the computes read that data{pick_note}."
         problems.truncate(10);
         problems
     }
+}
+
+/// GLSL calls a builtin "unknown" when no version of it takes the argument types given.
+fn builtin_hint(error: &str) -> String {
+    const BUILTINS: [&str; 24] = [
+        "mix", "clamp", "min", "max", "smoothstep", "step", "dot", "cross", "normalize", "length", "distance",
+        "pow", "abs", "sign", "floor", "fract", "mod", "sin", "cos", "exp", "sqrt", "reflect", "atan", "texture",
+    ];
+    let Some(name) = error.split("Unknown function '").nth(1).and_then(|r| r.split('\'').next()) else {
+        return String::new();
+    };
+    if !BUILTINS.contains(&name) {
+        return String::new();
+    }
+    format!(
+        " (`{name}` exists: no version of it takes these argument types. Check the type of each argument and of \
+the variable that gets the result, for example a `vec3` color stored in a `float`)"
+    )
 }
 
 /// What keeps a `Shader` widget from drawing: a missing `@shader`, a name the prelude cannot
@@ -1018,7 +1041,7 @@ builtin (`cpu`, `ram_used`, `hist`)"
     };
     let iface = shader::interface_of(node);
     match shader::compile(&def.code, &iface) {
-        Err(e) => out.push(format!("`@shader {name}` does not compile: {e}")),
+        Err(e) => out.push(format!("`@shader {name}` does not compile: {e}{}", builtin_hint(&e.to_string()))),
         Ok(_) => {
             if let Some(e) = shader::gpu_failure(shader::source_key(&def.code, &iface)) {
                 out.push(format!("the GPU refused `@shader {name}`: {e}"));

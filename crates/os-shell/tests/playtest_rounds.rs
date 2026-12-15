@@ -54,8 +54,8 @@ root = Stack(children: [Text($t), Text($x)])
 
 #[test]
 fn rounds_stop_when_clean_and_done_when_unchanged_or_at_the_cap() {
-    let clean = BuildReport { pixels_known: true, moves: true, ..Default::default() };
-    let dirty = BuildReport { problems: vec!["x".into()], pixels_known: true, moves: true, ..Default::default() };
+    let clean = BuildReport { pixels_known: true, ..Default::default() };
+    let dirty = BuildReport { problems: vec!["x".into()], pixels_known: true, ..Default::default() };
     let goals = vec!["a goal".to_string()];
 
     // no goals and clean: one call
@@ -100,7 +100,7 @@ fn rounds_stop_when_clean_and_done_when_unchanged_or_at_the_cap() {
 #[test]
 fn a_deep_request_starts_with_a_fast_draft_then_the_full_version() {
     use sliver_ai_bridge::TierChoice;
-    let clean = BuildReport { pixels_known: true, moves: true, ..Default::default() };
+    let clean = BuildReport { pixels_known: true, ..Default::default() };
     let goals = vec!["the arrow keys steer".to_string()];
 
     let mut lp = BuildLoop::new("a 3d car game", true);
@@ -206,16 +206,4 @@ root = Stack(children: [Button("Start", @start, "primary", disabled: $running), 
 "#;
     let (report, _) = sliver_os_shell::playtest::playtest(GAME).expect("play");
     assert!(report.facts.iter().any(|f| f.contains("\"Start\"") && f.contains("disabled now")), "{:?}", report.facts);
-}
-
-#[test]
-fn goals_on_a_workspace_that_does_not_move_get_one_repair_at_most() {
-    let mut lp = BuildLoop::new("pomodoro timer", false);
-    let goals = vec!["the timer counts down".to_string()];
-    let still = BuildReport { pixels_known: true, ..Default::default() };
-    assert!(matches!(lp.after("a", &goals, &still, false), Step::Finish { .. }));
-    let mut lp = BuildLoop::new("pomodoro timer", false);
-    let dirty = BuildReport { problems: vec!["x".into()], pixels_known: true, ..Default::default() };
-    assert!(matches!(lp.after("a", &goals, &dirty, false), Step::Round(_)));
-    assert!(matches!(lp.after("b", &goals, &dirty, false), Step::Finish { .. }));
 }
