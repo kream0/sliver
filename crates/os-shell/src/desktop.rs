@@ -1761,7 +1761,9 @@ impl DesktopKioskWindowApp {
             Some(r) => self.runtime.shader_probe(r, vw.max(1.0) as u32, vh.max(1.0) as u32),
             None => Some(Vec::new()),
         };
-        let report = crate::build::report(&self.runtime, pixels);
+        let report = crate::build::report(&self.runtime, pixels, |played| {
+            self.renderer.as_mut().and_then(|r| played.shader_probe(r, vw.max(1.0) as u32, vh.max(1.0) as u32))
+        });
         for p in report.play.failures.iter().chain(&report.problems) {
             println!("SLIVER desktop: problem: {p}");
         }

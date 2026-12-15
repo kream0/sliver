@@ -48,6 +48,8 @@ pub struct SliverRuntime {
 
 // above it a shader box runs under about 20 frames a second at its most pixels
 const SLOW_SHADER_MS_PER_MPX: f32 = 40.0;
+/// Words of the slow shader problem.
+pub const SLOW_SHADER_MARK: &str = "` is slow: about ";
 
 impl SliverRuntime {
     pub fn boot_in_memory() -> Result<Self> {
@@ -459,7 +461,7 @@ camera or the view from `iDrag` and `iZoom`"
             }
             if p.ms_per_mpx > SLOW_SHADER_MS_PER_MPX {
                 out.push(format!(
-                    "`@shader {name}` is slow: about {:.0} ms a frame for a million pixels (keep it under 25), so it stutters \
+                    "`@shader {name}{SLOW_SHADER_MARK}{:.0} ms a frame for a million pixels (keep it under 25), so it stutters \
 or runs blurred. Keep the look, make it cheaper: test a cheap bounding sphere or box before each detailed object, \
 loop only over the objects near the ray, at most 100 march steps, at most 24 soft shadow steps, AO and shadows only \
 on near hits",

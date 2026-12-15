@@ -21,13 +21,26 @@ impl BuildReport {
     }
 }
 
-/// `pixels`: the shader probe result, `None` when it failed
-pub fn report(rt: &SliverRuntime, pixels: Option<Vec<String>>) -> BuildReport {
+use crate::SLOW_SHADER_MARK as SLOW_MARK;
+
+/// `pixels`: the shader probe result, `None` when it failed. `probe`: the same probe, run again on
+/// the workspace after its play, where a game draws more objects.
+pub fn report(
+    rt: &SliverRuntime,
+    pixels: Option<Vec<String>>,
+    mut probe: impl FnMut(&mut SliverRuntime) -> Option<Vec<String>>,
+) -> BuildReport {
     let mut problems = rt.workspace_problems();
     let pixels_known = pixels.is_some();
     problems.extend(pixels.unwrap_or_default());
     let play = match playtest(&rt.host.arena().canonical_source()) {
-        Ok((play, _)) => play,
+        Ok((play, mut played)) => {
+            if played.has_shader() && !problems.iter().any(|p| p.contains(SLOW_MARK)) {
+                played.host.chrome.shader_time = 3.0;
+                problems.extend(probe(&mut played).unwrap_or_default().into_iter().filter(|p| p.contains(SLOW_MARK)));
+            }
+            play
+        }
         Err(e) => {
             eprintln!("SLIVER build: playtest failed: {e:#}");
             PlayReport::default()

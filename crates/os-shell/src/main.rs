@@ -318,7 +318,7 @@ async fn build_rounds(rt: &mut SliverRuntime, mut lp: sliver_os_shell::build::Bu
     loop {
         let done_said = std::mem::take(&mut rt.host.parser.arena.done_said);
         let pixels = probe_pixels(rt, gpu);
-        let rep = report(rt, pixels);
+        let rep = report(rt, pixels, |played| probe_pixels(played, gpu));
         let source = rt.host.arena().canonical_source();
         let goals = rt.host.arena().meta.goals.clone();
         if let Some(d) = &dump {
